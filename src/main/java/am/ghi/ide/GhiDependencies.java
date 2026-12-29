@@ -98,7 +98,7 @@ final class GhiDependencies {
             if(child.is(VFileProperty.SYMLINK))continue;
             if(child.isDirectory()){
                 if(child.getName().startsWith(".")||SKIP.contains(child.getName())||directory==root&&child.getName().equals("tests"))continue;
-                scan(context,root,child,namespace,model);
+                scan(context,root,child,namespace+"."+child.getName(),model);
             }else if(child.getName().endsWith(".ghi")){
                 PsiFile source=PsiManager.getInstance(context.getProject()).findFile(child);
                 if(source==null||model.sources.containsKey(source))continue;

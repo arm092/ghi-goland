@@ -77,14 +77,14 @@ public class GhiCoverageTest extends BasePlatformTestCase {
     }
     public void testRealCompilerCoverageActionAndFailedRun() throws Exception {
         String compiler=System.getenv("GHI_TEST_COMPILER");if(compiler==null)return;
-        String source="namespace app\nfunc Choose(value bool) int { if value { return 1 }; return 2 }\nfunc unused() int { return 3 }\n";
-        Files.writeString(root.resolve("main.ghi"),source);Files.createDirectories(root.resolve("tests"));
-        String test="namespace tests\nimport testing \"go:testing\"\nimport app\nfunc TestChoose(t *testing.T){if app.Choose(true)!=1 {t.Fatal(\"wrong\")}}\n";
+        String source="namespace app\npublic func Choose(value bool) int { if value { return 1 }; return 2 }\nfunc unused() int { return 3 }\n";
+        Files.writeString(Files.createDirectory(root.resolve("app")).resolve("main.ghi"),source);Files.createDirectories(root.resolve("tests"));
+        String test="namespace tests\nimport ghi.test\nimport app\nfunc TestChoose(t *test.T){test.Equal(t,1,app.Choose(true))}\n";
         Files.writeString(root.resolve("tests/main.ghi"),test);
         var virtual=LocalFileSystem.getInstance().refreshAndFindFileByNioFile(root);assertNotNull(virtual);virtual.refresh(false,true);
         contentUrl=virtual.getUrl();
         WriteAction.run(()->{var model=com.intellij.openapi.roots.ModuleRootManager.getInstance(myFixture.getModule()).getModifiableModel();model.addContentEntry(virtual.getUrl());model.commit();});
-        myFixture.configureFromExistingVirtualFile(virtual.findChild("main.ghi"));
+        myFixture.configureFromExistingVirtualFile(virtual.findFileByRelativePath("app/main.ghi"));
         var windows=com.intellij.openapi.wm.ToolWindowManager.getInstance(getProject());
         var coverageWindow=windows.getToolWindow("Ghi Coverage");
         if(coverageWindow==null)coverageWindow=windows.registerToolWindow("Ghi Coverage",true,com.intellij.openapi.wm.ToolWindowAnchor.RIGHT);
@@ -106,7 +106,7 @@ public class GhiCoverageTest extends BasePlatformTestCase {
         assertTrue(data.statements().stream().anyMatch(statement->statement.line()==2&&!statement.covered()));
         assertEquals(String.format(Locale.ROOT,"%.1f%%",100.0*data.covered()/data.statements().size()),data.percentage());
         var window=com.intellij.openapi.wm.ToolWindowManager.getInstance(getProject()).getToolWindow("Ghi Coverage");assertNotNull(window);
-        Files.writeString(root.resolve("tests/main.ghi"),test.replace("app.Choose(true)!=1","app.Choose(true)!=2"));
+        Files.writeString(root.resolve("tests/main.ghi"),test.replace("test.Equal(t,1","test.Equal(t,2"));
         run(action);assertTrue(coverage.files().isEmpty());waitFor(()->!coverage.status().startsWith("Running"));
         assertTrue(coverage.status(),coverage.status().startsWith("Tests failed"));assertTrue(coverage.files().isEmpty());
         // Stop a real sleeping test: it must not publish a profile from the previous successful run.

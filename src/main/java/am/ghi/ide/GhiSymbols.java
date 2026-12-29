@@ -50,6 +50,11 @@ final class GhiSymbols {
         if(!DumbService.isDumb(file.getProject()))for(var vf:FileTypeIndex.getFiles(GhiFileType.INSTANCE,GlobalSearchScope.projectScope(file.getProject()))) {
             if(file.getVirtualFile()!=null&&vf.equals(file.getVirtualFile())||GhiDependencies.generated(vf)
                 ||root!=null&&!GhiDependencies.inApplication(vf,root))continue;
+            var boundary=root!=null?root:com.intellij.openapi.roots.ProjectFileIndex.getInstance(file.getProject()).getContentRootForFile(vf);
+            if(boundary!=null){
+                String relative=com.intellij.openapi.vfs.VfsUtilCore.getRelativePath(vf,boundary,'/');
+                if(relative!=null&&(relative.startsWith("tests/fixtures/")||relative.startsWith("tests/")&&!testSource(result.sources.get(file))))continue;
+            }
             PsiFile other=PsiManager.getInstance(file.getProject()).findFile(vf);
             if(other!=null)result.add(other);
         }
@@ -59,7 +64,7 @@ final class GhiSymbols {
     }
     private void resolveImports(){
         for(Source source:sources.values())for(PendingImport pending:source.pendingImports){
-            boolean namespace=sources.values().stream().anyMatch(candidate->candidate.namespace.equals(pending.path));
+            boolean namespace=pending.path.equals("ghi.test")&&testSource(source)||sources.values().stream().anyMatch(candidate->candidate.namespace.equals(pending.path));
             boolean selected=symbols.stream().anyMatch(candidate->isType(candidate)&&candidate.scope.parent==null
                 &&(sources.get(candidate.file).namespace+"."+candidate.name).equals(pending.path));
             if(namespace==selected){
@@ -74,7 +79,7 @@ final class GhiSymbols {
     void addDependency(PsiFile file,String namespace){
         int before=symbols.size();add(file);
         String actual=sources.get(file).namespace;
-        if(!actual.equals(namespace)&&!actual.startsWith(namespace+".")){
+        if(!actual.equals(namespace)){
             sources.remove(file);symbols.subList(before,symbols.size()).clear();
         }
     }
@@ -194,7 +199,7 @@ final class GhiSymbols {
             boolean enumCase=scope.owner!=null&&scope.owner.kind.equals("enum")
                 &&(prev.equals("{")||prev.equals(",")||i>0&&lineBreak(text,ts.get(i-1).end,t.start));
             if(explicit||shortDecl||field||enumCase){
-                Symbol symbol=declare(s,t,enumCase?"enumCase":field?"field":prev.equals("const")?"const":"local",scope);symbol.visibility=enumCase||scope.owner!=null&&scope.owner.kind.equals("interface")?"public":visibility(s,i);
+                Symbol symbol=declare(s,t,enumCase?"enumCase":field?"field":prev.equals("const")?"const":"local",scope);symbol.visibility=enumCase||scope.owner!=null&&scope.owner.kind.equals("interface")?"public":visibility(s,explicit?i-1:i);
                 symbol.staticMember=field&&modifierBefore(s,i,"static");
                 if(enumCase){symbol.type=scope.owner.base.isEmpty()?scope.owner.name:scope.owner.base;continue;}
                 symbol.type=shortDecl?typeAt(ts,i+3):typeAt(ts,i+1);
@@ -296,6 +301,11 @@ final class GhiSymbols {
         }return false;
     }
     private static String visibility(Source source,int index){for(String value:List.of("public","protected","private"))if(modifierBefore(source,index,value))return value;return "private";}
+    boolean namespaceAccessible(Symbol symbol,PsiFile context){
+        return symbol.scope!=null&&symbol.scope.parent==null
+            &&(!testSource(sources.get(symbol.file))||testSource(sources.get(context)))
+            &&(sameNamespace(context,symbol.file)||symbol.visibility.equals("public"));
+    }
     private boolean sameNamespace(PsiFile first,PsiFile second){return sources.get(first).namespace.equals(sources.get(second).namespace);}
     Symbol symbolAt(PsiFile file,int offset){Source s=sources.get(file);if(s==null)return null;for(int i=0;i<s.tokens.size();i++){Token token=s.tokens.get(i);if(token.start<=offset&&offset<token.end)return resolveToken(s,i,new HashSet<>());}return null;}
     PsiElement resolve(PsiFile file,int offset){Symbol symbol=symbolAt(file,offset);return symbol==null?null:symbol.psi();}
@@ -378,10 +388,26 @@ final class GhiSymbols {
         Symbol declared=type(expression,call.file);
         return declared==null?null:instantiate(declared,expression);
     }
+    static boolean testSource(Source source){
+        return source.namespace.equals("tests")||source.namespace.startsWith("tests.");
+    }
+    private static List<Symbol> testMembers(Source source){
+        List<Symbol> members=new ArrayList<>();
+        for(String signature:List.of("T","B","Equal t want got","NotEqual t want got","True t value","False t value",
+            "Contains t collection value","Require t ok message","Request t handler method target body headers...",
+            "Status t response code","JSONEqual t expected actual","Fixture t name","FixtureJSON t name","NewFactory builder")){
+            String[] parts=signature.split(" ");
+            Symbol member=new Symbol(parts[0],parts.length==1?"type":"func",-1,source.file,source.scopes.getFirst());
+            member.parameters=List.of(parts).subList(1,parts.length);
+            members.add(member);
+        }
+        return members;
+    }
     private Symbol imported(Source s,Symbol alias,String name){
         String namespace=alias.importNamespace;
+        if(namespace.equals("ghi.test")&&testSource(s))return testMembers(s).stream().filter(member->member.name.equals(name)).findFirst().orElse(null);
         if(namespace.startsWith("go:"))return GhiGoSymbols.packageMembers(namespace.substring(3),s.file).stream().filter(symbol->symbol.name.equals(name)).findFirst().orElse(null);
-        for(Symbol symbol:symbols)if(symbol.scope.parent==null&&!isImport(symbol)&&symbol.name.equals(name)&&sources.get(symbol.file).namespace.equals(namespace))return symbol;
+        for(Symbol symbol:symbols)if(symbol.scope.parent==null&&!isImport(symbol)&&symbol.name.equals(name)&&sources.get(symbol.file).namespace.equals(namespace)&&namespaceAccessible(symbol,s.file))return symbol;
         return null;
     }
     private static boolean isImport(Symbol symbol){return symbol.kind.equals("import")||symbol.kind.equals("typeImport");}
@@ -400,7 +426,7 @@ final class GhiSymbols {
     }
     private Symbol selectedTarget(Symbol selected){
         Symbol found=null;
-        for(Symbol candidate:symbols)if(isType(candidate)&&candidate.scope.parent==null&&(sources.get(candidate.file).namespace+"."+candidate.name).equals(selected.importNamespace)){
+        for(Symbol candidate:symbols)if(isType(candidate)&&candidate.scope.parent==null&&(sources.get(candidate.file).namespace+"."+candidate.name).equals(selected.importNamespace)&&namespaceAccessible(candidate,selected.file)){
             if(found!=null)return null;found=candidate;
         }
         return found;
@@ -409,7 +435,14 @@ final class GhiSymbols {
     private Symbol selectedBinding(PsiFile file,String name){
         Symbol found=null;int count=0;
         for(Symbol candidate:symbols)if(candidate.scope.parent==null&&candidate.name.equals(name)){
-            if(candidate.file==file&&isImport(candidate)){count++;found=candidate.kind.equals("typeImport")&&!candidate.explicitAlias?selectedTarget(candidate):candidate;}
+            if(candidate.file==file&&isImport(candidate)){
+                count++;
+                found=candidate;
+                if(candidate.kind.equals("typeImport")){
+                    Symbol target=selectedTarget(candidate);
+                    if(target==null||!candidate.explicitAlias)found=target;
+                }
+            }
             else if(!isImport(candidate)&&sameNamespace(file,candidate.file))count++;
         }
         return count==1?found:null;
@@ -427,7 +460,7 @@ final class GhiSymbols {
         if(hasSelectedImport(context,name)){Symbol binding=selectedBinding(context,name);return binding!=null&&binding.kind.equals("typeImport")?selectedTarget(binding):binding;}
         int dot=name.indexOf('.');
         if(dot>0)for(Symbol alias:symbols)if(alias.file==context&&alias.kind.equals("import")&&alias.name.equals(name.substring(0,dot)))return imported(sources.get(context),alias,name.substring(dot+1));
-        for(Symbol symbol:symbols)if(Set.of("class","interface","type","enum").contains(symbol.kind)&&(symbol.name.equals(name)&&sameNamespace(context,symbol.file)||(sources.get(symbol.file).namespace+"."+symbol.name).equals(name)))return symbol;return null;}
+        for(Symbol symbol:symbols)if(Set.of("class","interface","type","enum").contains(symbol.kind)&&namespaceAccessible(symbol,context)&&(symbol.name.equals(name)&&sameNamespace(context,symbol.file)||(sources.get(symbol.file).namespace+"."+symbol.name).equals(name)))return symbol;return null;}
     private Symbol asType(Symbol symbol,PsiFile context){
         return asType(symbol,context,new HashSet<>());
     }
@@ -597,14 +630,15 @@ final class GhiSymbols {
             String namespace="";
             if(dot>=0){StringBuilder path=new StringBuilder();for(int at=importStart+1;at<dot;at++)path.append(s.tokens.get(at).text);namespace=path.toString();}
             if(s.tokens.subList(importStart+1,Math.min(index,s.tokens.size())).stream().anyMatch(token->token.text.equals("as")))return List.of();
-            return importCompletions(namespace);
+            return importCompletions(namespace,file);
         }
         boolean construction=constructionContext(s,index);
         LinkedHashMap<String,Symbol> result=new LinkedHashMap<>();
         if(dot>=0){Symbol receiver=receiver(s,dot-1,new HashSet<>());if(receiver==null)return List.of();
             if(receiver.kind.equals("import")){
+                if(receiver.importNamespace.equals("ghi.test")&&testSource(s))return construction?List.of():testMembers(s);
                 if(receiver.importNamespace.startsWith("go:"))return GhiGoSymbols.packageMembers(receiver.importNamespace.substring(3),file);
-                for(Symbol symbol:symbols)if(symbol.scope.parent==null&&!isImport(symbol)&&sources.get(symbol.file).namespace.equals(receiver.importNamespace))result.putIfAbsent(symbol.name,symbol);
+                for(Symbol symbol:symbols)if(symbol.scope.parent==null&&!isImport(symbol)&&sources.get(symbol.file).namespace.equals(receiver.importNamespace)&&namespaceAccessible(symbol,file))result.putIfAbsent(symbol.name,symbol);
                 return completionValues(result,construction,file);
             }
             Symbol cls=asType(receiver,file);if(cls!=null&&cls.external!=null)return GhiGoSymbols.members(cls);Symbol current=enclosingClass(s.scope(offset));
@@ -630,16 +664,20 @@ final class GhiSymbols {
         }
         return completionValues(result,construction,file);
     }
-    private List<Symbol> importCompletions(String parent){
+    private List<Symbol> importCompletions(String parent,PsiFile context){
         Map<String,Symbol> result=new LinkedHashMap<>();Set<String> ambiguous=new HashSet<>();
+        if(testSource(sources.get(context))&&(parent.isEmpty()||parent.equals("ghi"))){
+            String child=parent.isEmpty()?"ghi":"test";
+            result.put(child,new Symbol(child,"namespace",-1,context,sources.get(context).scopes.getFirst()));
+        }
         String prefix=parent.isEmpty()?"":parent+".";
-        for(Source source:sources.values())if(source.namespace.startsWith(prefix)){
+        for(Source source:sources.values())if(source.namespace.startsWith(prefix)&&(!testSource(source)||testSource(sources.get(context)))){
             String remainder=source.namespace.substring(prefix.length());
             if(remainder.isEmpty())continue;
             String child=remainder.split("\\.",2)[0];
             result.putIfAbsent(child,new Symbol(child,"namespace",-1,source.file,source.scopes.getFirst()));
         }
-        for(Symbol symbol:symbols)if(isType(symbol)&&symbol.scope.parent==null&&sources.get(symbol.file).namespace.equals(parent)){
+        for(Symbol symbol:symbols)if(isType(symbol)&&symbol.scope.parent==null&&sources.get(symbol.file).namespace.equals(parent)&&namespaceAccessible(symbol,context)){
             if(result.containsKey(symbol.name)&&result.get(symbol.name).kind.equals("namespace")){
                 ambiguous.add(symbol.name);result.remove(symbol.name);
             }else if(!ambiguous.contains(symbol.name))result.putIfAbsent(symbol.name,symbol);

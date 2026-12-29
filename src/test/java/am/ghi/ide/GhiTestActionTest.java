@@ -13,6 +13,25 @@ public class GhiTestActionTest extends BasePlatformTestCase {
     private Path root;
     @Override protected void setUp() throws Exception{super.setUp();root=Files.createTempDirectory("ghi-test-options-");}
     @Override protected void tearDown() throws Exception{try{if(root!=null)try(var files=Files.walk(root)){for(var file:files.sorted(Comparator.reverseOrder()).toList())Files.deleteIfExists(file);}}finally{super.tearDown();}}
+    public void testQualityActions() throws Exception {
+        for(String id:List.of("Lint","Preview","Fix","Quality"))assertNotNull(ActionManager.getInstance().getAction("Ghi."+id));
+        assertEquals(List.of("ghi","fix","--dry-run","--diff",root.toString()),
+            GhiCommand.create("ghi",root,"preview","ignored").getCommandLineList(null));
+        String compiler=System.getenv("GHI_TEST_COMPILER");if(compiler==null||compiler.isBlank())return;
+        Path file=root.resolve("main.ghi");
+        String original="namespace main\nfunc main(){println(1)}\n";
+        for(String operation:List.of("lint","preview","fix","quality")){
+            Files.writeString(file,original);
+            var process=GhiCommand.create(compiler,root,operation,"ignored").withRedirectErrorStream(true).createProcess();
+            try{
+                assertTrue(process.waitFor(30,TimeUnit.SECONDS));
+                String output=new String(process.getInputStream().readAllBytes(),StandardCharsets.UTF_8);
+                assertEquals(output,0,process.exitValue());
+                if(operation.equals("lint")||operation.equals("preview"))assertEquals(original,Files.readString(file));
+                else assertTrue(Files.readString(file).contains("\tprintln(1)"));
+            }finally{process.destroyForcibly();}
+        }
+    }
     public void testActionsAndValidatedArguments(){
         assertNotNull(ActionManager.getInstance().getAction("Ghi.TestWithRace"));
         assertNotNull(ActionManager.getInstance().getAction("Ghi.RunBenchmarks"));
@@ -33,7 +52,7 @@ public class GhiTestActionTest extends BasePlatformTestCase {
     }
     public void testRealBenchmarksRaceFailureAndCancellation() throws Exception{
         String compiler=System.getenv("GHI_TEST_COMPILER");if(compiler==null||compiler.isBlank())return;
-        Files.writeString(root.resolve("main.ghi"),"namespace app\nfunc Choose() int { return 1 }\n");Files.createDirectory(root.resolve("tests"));
+        Files.writeString(Files.createDirectory(root.resolve("app")).resolve("main.ghi"),"namespace app\npublic func Choose() int { return 1 }\n");Files.createDirectory(root.resolve("tests"));
         Files.writeString(root.resolve("tests/main.ghi"),"namespace tests\nimport testing \"go:testing\"\nimport app\nfunc TestChoose(t *testing.T){if app.Choose()!=1 {t.Fatal(\"wrong\")}}\nfunc BenchmarkChoose(b *testing.B){for i := 0; i < b.N; i++ {app.Choose()}}\n");
         var settings=new GhiSettings.State();settings.benchmarkPattern="Choose";settings.benchmarkTime="2x";settings.benchmarkCount="2";
         var bench=GhiTestCommand.benchmark(compiler,root,settings).createProcess();

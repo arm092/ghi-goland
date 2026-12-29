@@ -28,6 +28,14 @@ abstract class GhiAction extends DumbAwareAction {
             public void run(ProgressIndicator indicator){
                 try{
                     var handler=new KillableColoredProcessHandler(command);
+                    if(operation.equals("fix")||operation.equals("quality")){
+                        handler.addProcessListener(new ProcessAdapter(){
+                            @Override public void processTerminated(ProcessEvent event){
+                                var root=com.intellij.openapi.vfs.LocalFileSystem.getInstance().findFileByNioFile(directory);
+                                if(root!=null)root.refresh(true,true);
+                            }
+                        });
+                    }
                     ProcessTerminatedListener.attach(handler,project);
                     ApplicationManager.getApplication().invokeLater(()->{
                         if(project.isDisposed()){handler.destroyProcess();return;}
@@ -41,6 +49,10 @@ abstract class GhiAction extends DumbAwareAction {
             }
         });
     }
+    public static final class Lint extends GhiAction {public Lint(){super("lint");}}
+    public static final class Preview extends GhiAction {public Preview(){super("preview");}}
+    public static final class Fix extends GhiAction {public Fix(){super("fix");}}
+    public static final class Quality extends GhiAction {public Quality(){super("quality");}}
     public static final class Build extends GhiAction {public Build(){super("build");}}
     public static final class Run extends GhiAction {public Run(){super("run");}}
 }

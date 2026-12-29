@@ -5,6 +5,66 @@ import com.intellij.lang.LanguageCommenters;
 import java.nio.file.*;
 import java.util.concurrent.TimeUnit;
 public class GhiIdeTest extends BasePlatformTestCase {
+    // GoLand's linter listens for file renames and needs a real filesystem path.
+    private com.intellij.psi.PsiFile physicalSource(String name,String text) throws Exception {
+        Path path=diskRoot.resolve(name);
+        Files.createDirectories(path.getParent());
+        Files.writeString(path,text);
+        var fs=com.intellij.openapi.vfs.LocalFileSystem.getInstance();
+        var root=fs.refreshAndFindFileByNioFile(diskRoot);
+        var source=fs.refreshAndFindFileByNioFile(path);
+        assertNotNull(root);assertNotNull(source);
+        physicalRootUrl=root.getUrl();
+        com.intellij.openapi.application.WriteAction.run(()->{
+            var roots=com.intellij.openapi.roots.ModuleRootManager.getInstance(myFixture.getModule()).getModifiableModel();
+            roots.addContentEntry(root.getUrl());roots.commit();
+        });
+        return com.intellij.psi.PsiManager.getInstance(getProject()).findFile(source);
+    }
+    public void testTypeFileRename() throws Exception {
+        var file=physicalSource("http_server.ghi","namespace main\nclass HTTPServer {}\n");
+        myFixture.configureFromExistingVirtualFile(file.getVirtualFile());
+        myFixture.getEditor().getCaretModel().moveToOffset(file.getText().indexOf("Server"));
+        myFixture.renameElementAtCaret("APIClient");
+        assertEquals("api_client.ghi",file.getName());
+    }
+    public void testPackageNamespaceMustMatchSubdirectory(){
+        myFixture.addFileToProject("mojave.lock","{\"version\":1,\"packages\":[{\"namespace\":\"acme.lib\"}]}");
+        myFixture.addFileToProject(".ghi/packages/acme.lib/data/item.ghi","namespace acme.lib.data\npublic class Item {}\n");
+        myFixture.addFileToProject(".ghi/packages/acme.lib/data/other.ghi","namespace acme.lib\npublic class Other {}\n");
+        myFixture.addFileToProject("tests/example.ghi","namespace tests\npublic class Example {}\n");
+        var file=myFixture.configureByText("main.ghi","namespace main\nfunc main(){}\n");
+        assertEquals(1,GhiTypeImports.candidates(file,"Item").size());
+        assertTrue(GhiTypeImports.candidates(file,"Other").isEmpty());
+        assertTrue(GhiTypeImports.candidates(file,"Example").isEmpty());
+    }
+    public void testBuiltInTestNamespace(){
+        var file=myFixture.configureByText("tests.ghi","namespace tests.unit\nimport ghi.test as check\nfunc TestA(t *check.T){check.<caret>}\n");
+        var names=GhiSymbols.forFile(file).complete(file,myFixture.getCaretOffset()).stream().map(symbol->symbol.name).toList();
+        assertTrue(names.toString(),names.containsAll(java.util.List.of("T","B","Equal","FixtureJSON","NewFactory","Request")));
+        file=myFixture.configureByText("main.ghi","namespace main\nimport ghi.test\nfunc main(){test.<caret>}\n");
+        assertTrue(GhiSymbols.forFile(file).complete(file,myFixture.getCaretOffset()).isEmpty());
+    }
+    public void testExplicitNamespaceVisibilityAcrossImportsAndCompletion(){
+        var library=myFixture.addFileToProject("library/types.ghi","namespace app.library\npublic class Visible {}\nprivate class Hidden {}\nclass DefaultPrivate {}\npublic interface Reader {}\npublic enum Color {Red}\npublic type Label string\npublic func exported() {}\nprivate func hidden() {}\npublic const Answer int = 42\nprivate const Secret int = 1\npublic var Shared int\nvar Internal int\n");
+        for(String namespace:java.util.List.of("main","app","app.library.child")){
+            var file=myFixture.configureByText("consumer.ghi","namespace "+namespace+"\nimport app.library as lib\nfunc use(){lib.<caret>}\n");
+            var model=GhiSymbols.forFile(file);var names=model.complete(file,myFixture.getCaretOffset()).stream().map(s->s.name).toList();
+            assertTrue(names.toString(),names.containsAll(java.util.List.of("Visible","Reader","Color","Label","exported","Answer","Shared")));
+            for(String name:java.util.List.of("Hidden","DefaultPrivate","hidden","Secret","Internal"))assertFalse(namespace+": "+names,names.contains(name));
+            assertNull(model.type("app.library.Hidden",file));assertNotNull(model.type("app.library.Visible",file));
+            assertTrue(GhiTypeImports.candidates(file,"Hidden").isEmpty());
+            assertFalse(GhiTypeImports.candidates(file,"Visible").isEmpty());
+        }
+        var file=myFixture.configureByText("same.ghi","namespace app.library\nfunc use(){<caret>}\n");
+        var model=GhiSymbols.forFile(file);var names=model.complete(file,myFixture.getCaretOffset()).stream().map(s->s.name).toList();
+        assertTrue(names.toString(),names.containsAll(java.util.List.of("Hidden","DefaultPrivate","hidden","Secret","Internal")));
+        assertEquals(library,model.type("Hidden",file).file);
+        file=myFixture.configureByText("selected.ghi","namespace main\nimport app.library.Hidden as Alias\nfunc use(){Alias}\n");
+        model=GhiSymbols.forFile(file);assertNull(model.type("Alias",file));assertNull(model.resolve(file,file.getText().lastIndexOf("Alias")));
+        file=myFixture.configureByText("selected-public.ghi","namespace main\nimport app.library.Visible as Alias\nfunc use(){new Alias()}\n");
+        assertNotNull(GhiSymbols.forFile(file).type("Alias",file));
+    }
     public void testAbstractAndStaticMemberNavigationCompletionAndHints(){
         String source="namespace main\nclass Item { public label string }\n"
             +"abstract class Base {\npublic abstract func describe(value string) string\n"
@@ -75,12 +135,16 @@ public class GhiIdeTest extends BasePlatformTestCase {
     public void testCompilerAbstractStaticTypesAndDiagnostics() throws Exception {
         String compiler=System.getenv("GHI_TEST_FEATURE_COMPILER");if(compiler==null||compiler.isBlank())return;
         Path root=Files.createDirectory(diskRoot.resolve("abstract-static"));Path library=Files.createDirectory(root.resolve("model"));
-        Files.writeString(library.resolve("factory.ghi"),"namespace model\nclass Node {}\nclass Factory[T any] {public static count int = 0\npublic static func identity(value T) T{return value}}\n");
+        Files.writeString(library.resolve("factory.ghi"),"namespace model\npublic class Factory[T any] {public static count int = 0\npublic static func identity(value T) T{return value}}\n");
+        Files.writeString(library.resolve("node.ghi"),"namespace model\npublic class Node {}\n");
+        myFixture.addFileToProject("model/node.ghi",Files.readString(library.resolve("node.ghi")));
         myFixture.addFileToProject("model/factory.ghi",Files.readString(library.resolve("factory.ghi")));
-        String source="namespace main\nimport model.Node as Alias\nimport model.Factory as Maker\n"
-            +"abstract class Reader {public abstract func read(value ?Alias) ?Alias}\n"
-            +"class Concrete extends Reader {public override func read(value ?Alias) ?Alias{return value}}\n"
-            +"class Child extends Maker[?Alias] {}\nfunc main(){\n_ = Maker[?Alias].identity(nil)\n_ = Child.identity(nil)\n_ = Maker[int].count\nvar reader Reader = new Concrete()\n_ = reader.read(nil)\n}\n";
+        Files.writeString(root.resolve("reader.ghi"),"namespace main\nimport model.Node as Alias\nabstract class Reader {public abstract func read(value ?Alias) ?Alias}\n");
+        String concrete="namespace main\nimport model.Node as Alias\nclass Concrete extends Reader {public override func read(value ?Alias) ?Alias{return value}}\n";
+        Files.writeString(root.resolve("concrete.ghi"),concrete);
+        Files.writeString(root.resolve("child.ghi"),"namespace main\nimport model.Node as Alias\nimport model.Factory as Maker\nclass Child extends Maker[?Alias] {}\n");
+        myFixture.addFileToProject("child.ghi",Files.readString(root.resolve("child.ghi")));
+        String source="namespace main\nimport model.Node as Alias\nimport model.Factory as Maker\nfunc main(){\n_ = Maker[?Alias].identity(nil)\n_ = Child.identity(nil)\n_ = Maker[int].count\nvar reader Reader = new Concrete()\n_ = reader.read(nil)\n}\n";
         Path path=root.resolve("main.ghi");Files.writeString(path,source);
         var virtual=com.intellij.openapi.vfs.LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path);assertNotNull(virtual);myFixture.configureFromExistingVirtualFile(virtual);
         var settings=GhiSettings.get(getProject()).getState();String previousCompiler=settings.executable,previousDirectory=settings.directory;
@@ -98,15 +162,22 @@ public class GhiIdeTest extends BasePlatformTestCase {
             assertEquals("int",GhiTypeDocumentation.typeAt(json,path,snapshot.sha,snapshot.text,snapshot.text.indexOf("Maker[int].count")+11));
             var model=GhiSymbols.forFile(myFixture.getFile());
             assertEquals(java.util.List.of("value ?Alias"),model.callAt(myFixture.getFile(),source.indexOf("Child.identity(nil)")+15).symbol().parameters);
-            String invalid=source.replace("public override func read(value ?Alias) ?Alias{return value}","");
-            var problems=new GhiExternalAnnotator().doAnnotate(new GhiExternalAnnotator.Input(compiler,root,path,invalid,42,true));
+            String invalid="namespace main\nclass Concrete extends Reader {}\n";
+            var problems=new GhiExternalAnnotator().doAnnotate(new GhiExternalAnnotator.Input(compiler,root,root.resolve("concrete.ghi"),invalid,42,true));
             assertFalse(problems.isEmpty());assertTrue(problems.toString(),problems.stream().anyMatch(p->p.message().contains("abstract method read")));
         }finally{settings.executable=previousCompiler;settings.directory=previousDirectory;}
     }
     private Path diskRoot;
+    private String physicalRootUrl;
     protected void setUp() throws Exception {super.setUp();diskRoot=Files.createTempDirectory("ghi-ide-test-");}
     protected void tearDown() throws Exception {
-        try { if(diskRoot!=null) {try(var files=Files.walk(diskRoot)){for(Path file:files.sorted(java.util.Comparator.reverseOrder()).toList())Files.deleteIfExists(file);}} }
+        try {
+            if(physicalRootUrl!=null)com.intellij.openapi.application.WriteAction.run(()->{
+                var roots=com.intellij.openapi.roots.ModuleRootManager.getInstance(myFixture.getModule()).getModifiableModel();
+                for(var entry:roots.getContentEntries())if(entry.getUrl().equals(physicalRootUrl))roots.removeContentEntry(entry);
+                roots.commit();
+            });
+            if(diskRoot!=null) {try(var files=Files.walk(diskRoot)){for(Path file:files.sorted(java.util.Comparator.reverseOrder()).toList())Files.deleteIfExists(file);}} }
         finally {super.tearDown();}
     }
     public void testFileRecognitionAndServices(){
@@ -147,7 +218,8 @@ public class GhiIdeTest extends BasePlatformTestCase {
         String compiler=System.getenv("GHI_TEST_COMPILER");
         if(compiler==null || compiler.isBlank())return;
         Path path=Files.createDirectory(diskRoot.resolve("real compiler project"));
-        Files.writeString(path.resolve("main.ghi"),"namespace main\nimport fmt \"go:fmt\"\nimport os \"go:os\"\nclass User { public func name() string {return \"Ghi IDE\"}}\nfunc main(){fmt.Println(new User().name(),os.Args[1])}\n");
+        Files.writeString(path.resolve("main.ghi"),"namespace main\nimport fmt \"go:fmt\"\nimport os \"go:os\"\nfunc main(){fmt.Println(new User().name(),os.Args[1])}\n");
+        Files.writeString(path.resolve("user.ghi"),"namespace main\nclass User { public func name() string {return \"Ghi IDE\"}}\n");
         var process=GhiCommand.create(compiler,path,"run","\"two words\"").withRedirectErrorStream(true).createProcess();
         try{
             assertTrue("Compiler timed out",process.waitFor(90,TimeUnit.SECONDS));
@@ -281,12 +353,9 @@ public class GhiIdeTest extends BasePlatformTestCase {
     }
     public void testTernaryCompilerFormattingAndDiagnostics() throws Exception {
         String compiler=System.getenv("GHI_TEST_COMPILER");if(compiler==null||compiler.isBlank())return;
-        var versionProcess=new ProcessBuilder(compiler,"--version").redirectErrorStream(true).start();
-        assertTrue(versionProcess.waitFor(10,TimeUnit.SECONDS));
-        String version=new String(versionProcess.getInputStream().readAllBytes(),java.nio.charset.StandardCharsets.UTF_8);
-        if(!version.matches("(?s).*v0\\.2\\.(?:1[0-9]|[2-9][0-9])(?:\\D.*)?"))return;
         Path root=Files.createDirectory(diskRoot.resolve("ternary-compiler"));Path path=root.resolve("main.ghi");
-        String source="namespace main\nclass User { public name string; constructor(name string){this.name=name} }\n"
+        Files.writeString(root.resolve("user.ghi"),"namespace main\nclass User { public name string; constructor(name string){this.name=name} }\n");
+        String source="namespace main\n"
             +"func main(){var maybe ?User = new User(\"A\" ); println(maybe != nil ? maybe.name : \"none\" ); println(false ? \"x\" : (true ? \"y\" : \"z\" ))}\n";
         Files.writeString(path,source);
         var input=new GhiExternalAnnotator.Input(compiler,root,path,source,0);
@@ -352,13 +421,14 @@ public class GhiIdeTest extends BasePlatformTestCase {
         String compiler=System.getenv("GHI_TEST_HOVER_COMPILER");if(compiler==null||compiler.isBlank())return;
         Path root=Files.createDirectory(diskRoot.resolve("type-hover-0213"));
         Path model=Files.createDirectory(root.resolve("model"));
-        Files.writeString(model.resolve("node.ghi"),"namespace model\r\nclass Node { constructor() {} }\r\n");
-        String source=("namespace main\n"
-            +"import \"go:strconv\"\nimport model.Node as Alias\n// Ղ original UTF-8 bytes\n"
+        Files.writeString(model.resolve("node.ghi"),"namespace model\r\npublic class Node { constructor() {} }\r\n");
+        Files.writeString(root.resolve("box.ghi"),"namespace main\nimport model.Node as Alias\n"
             +"class Box[T any] {\n constructor() {}\n public func echo(value T) T { return value }\n"
             +" public func nullable(value ?Alias = nil) ?Alias { return value }\n"
             +" public func result(value ?Alias) (?Alias, error) { return value, nil }\n"
-            +" public func choose(condition bool) int { return condition ? (match 1 { 1 => 4, default => 5, }) : 6 }\n}\n"
+            +" public func choose(condition bool) int { return condition ? (match 1 { 1 => 4, default => 5, }) : 6 }\n}\n");
+        String source=("namespace main\n"
+            +"import \"go:strconv\"\nimport model.Node as Alias\n// Ղ original UTF-8 bytes\n"
             +"func identity(value int) int { return value }\nfunc main() {\n"
             +" box := new Box[?Alias]()\n condition := true\n _ = strconv.Atoi(\"42\")\n"
             +" _ = condition ? 4 : 5\n _ = match 1 { 1 => 4, default => 5, }\n"
@@ -463,26 +533,36 @@ public class GhiIdeTest extends BasePlatformTestCase {
             new Case("namespace main\nclass Box { public override func missing(){} }\nfunc main(){}\n",1,0,"Box.missing: override requires an accessible parent method"),
             new Case("namespace main\nclass Base[T any] {}\nclass Child extends Base[int, string] {}\nfunc main(){}\n",2,0,"parent Base expects 1 type arguments, got 2")
         );
-        Path root=Files.createDirectory(diskRoot.resolve("compiler diagnostic paths with spaces"));Path path=root.resolve("main.ghi");
+        Path base=Files.createDirectory(diskRoot.resolve("compiler diagnostic paths with spaces"));
         var annotator=new GhiExternalAnnotator();String saved="namespace main\nfunc main(){}\n";
         for(var fixture:cases){
-            Files.writeString(path,fixture.source());
-            var problems=annotator.doAnnotate(new GhiExternalAnnotator.Input(compiler,root,path,fixture.source(),42));
+            Path root=Files.createTempDirectory(base,"case");
+            String[] lines=fixture.source().split("\n");
+            String type=lines[1].startsWith("class Base")?"base":"box";
+            boolean inMain=lines[2].startsWith("func main");
+            Path path=root.resolve(fixture.line()==1?"box.ghi":inMain?"main.ghi":"child.ghi");
+            String text="namespace main\n"+(fixture.line()==1?lines[1]:"\n"+lines[2])+"\n";
+            if(fixture.line()!=1)Files.writeString(root.resolve(type+".ghi"),"namespace main\n"+lines[1]+"\n");
+            if(fixture.line()==1||!inMain)Files.writeString(root.resolve("main.ghi"),saved);
+            String original=inMain&&fixture.line()!=1?saved:"namespace main\n";
+            Files.writeString(path,text);
+            var problems=annotator.doAnnotate(new GhiExternalAnnotator.Input(compiler,root,path,text,42));
             assertEquals(fixture.source(),1,problems.size());
             assertEquals(fixture.line(),problems.getFirst().line());assertEquals(fixture.column(),problems.getFirst().column());
             String editorMessage=problems.getFirst().message();
             assertTrue(editorMessage,editorMessage.startsWith(fixture.message()));
             assertTrue(editorMessage,editorMessage.equals(fixture.message())||editorMessage.substring(fixture.message().length()).startsWith("\n= hint: "));
-            Files.writeString(path,saved);
-            var overlay=annotator.doAnnotate(new GhiExternalAnnotator.Input(compiler,root,path,fixture.source(),42,true));
+            Files.writeString(path,original);
+            var overlay=annotator.doAnnotate(new GhiExternalAnnotator.Input(compiler,root,path,text,42,true));
             assertEquals(1,overlay.size());
             assertEquals(fixture.message(),overlay.getFirst().message());
             assertEquals(problems.getFirst().line(),overlay.getFirst().line());
             assertEquals(problems.getFirst().column(),overlay.getFirst().column());
-            assertEquals(saved,Files.readString(path));
+            assertEquals(original,Files.readString(path));
         }
-        Files.createDirectory(root.resolve("library"));
-        Files.writeString(root.resolve("library/box.ghi"),"namespace app.box\nclass Box[T any] { constructor(value T){} }\n");
+        Path root=Files.createTempDirectory(base,"alias");Path path=root.resolve("main.ghi");
+        Files.createDirectories(root.resolve("app/box"));
+        Files.writeString(root.resolve("app/box/box.ghi"),"namespace app.box\npublic class Box[T any] { constructor(value T){} }\n");
         String aliased="namespace main\nimport app.box.Box as Alias\nfunc main(){new Alias[int]()}\n";
         Files.writeString(path,aliased);
         var problems=annotator.doAnnotate(new GhiExternalAnnotator.Input(compiler,root,path,aliased,42));
@@ -509,7 +589,7 @@ public class GhiIdeTest extends BasePlatformTestCase {
         assertEquals(saved,Files.readString(path));
     }
     public void testImportedNamespaceAndIncompleteMemberCompletion(){
-        var library=myFixture.addFileToProject("users/person.ghi","namespace app.users\nclass Person { public name string }\nfunc create() Person { return new Person() }\n");
+        var library=myFixture.addFileToProject("users/person.ghi","namespace app.users\npublic class Person { public name string }\npublic func create() Person { return new Person() }\n");
         var file=myFixture.configureByText("imports.ghi","namespace main\nimport app.users as users\nfunc main(){ person := new users.Person(); person.<caret>\n");
         var model=GhiSymbols.forFile(file);var target=model.resolve(file,file.getText().indexOf("Person"));assertNotNull(target);assertEquals(library,target.getContainingFile());
         assertEquals("name",model.complete(file,myFixture.getCaretOffset()).getFirst().name);
@@ -532,7 +612,7 @@ public class GhiIdeTest extends BasePlatformTestCase {
         assertNotNull(new GhiParameterInfo().findElementForParameterInfo(context));
         assertEquals(java.util.List.of("name string","count int"),((GhiSymbols.Symbol)((Object[])items[0])[0]).parameters);
     }    public void testExplicitGenericConstructionHintsAndNavigation(){
-        var library=myFixture.addFileToProject("models/box.ghi","namespace app.models\nclass Box[T any] { public value T\n constructor(value T, count int = 1){ this.value=value }\n}\nfunc build() {}\ninterface Reader {}\n");
+        var library=myFixture.addFileToProject("models/box.ghi","namespace app.models\npublic class Box[T any] { public value T\n constructor(value T, count int = 1){ this.value=value }\n}\npublic func build() {}\npublic interface Reader {}\n");
         var file=myFixture.configureByText("construct.ghi","namespace main\nimport app.models as models\nfunc main(){ value := new models.Box[string](\"hello\", <caret>2); value.value = \"world\" }\n");
         var model=GhiSymbols.forFile(file);var call=model.callAt(file,myFixture.getCaretOffset());assertNotNull(call);
         assertEquals("constructor",call.symbol().name);assertEquals(1,call.parameter());assertEquals(java.util.List.of("value string","count int = 1"),call.symbol().parameters);
@@ -628,10 +708,10 @@ public class GhiIdeTest extends BasePlatformTestCase {
     }
     public void testEnumCasesNavigationCompletionAndValueTypes(){
         var library=myFixture.addFileToProject("models/enums.ghi","namespace models\n"
-            +"enum Direction {North, South,}\n"
-            +"enum Status string {Pending = \"pending\", Done = \"done\",}\n"
-            +"enum Code int {Ok = 200, Missing = 404,}\n"
-            +"enum SwitchState bool {On = true, Off = false,}\n");
+            +"public enum Direction {North, South,}\n"
+            +"public enum Status string {Pending = \"pending\", Done = \"done\",}\n"
+            +"public enum Code int {Ok = 200, Missing = 404,}\n"
+            +"public enum SwitchState bool {On = true, Off = false,}\n");
         String source="namespace main\nimport models as m\nfunc use(direction m.Direction,status string,code int,enabled bool){\n"
             +"direction=m.Direction.North;status=m.Status.Pending;code=m.Code.Ok;enabled=m.SwitchState.On\n}\n";
         var file=myFixture.configureByText("enum-use.ghi",source);var model=GhiSymbols.forFile(file);
@@ -653,13 +733,14 @@ public class GhiIdeTest extends BasePlatformTestCase {
     public void testCompilerChecksBackedEnumCases() throws Exception {
         String compiler=System.getenv("GHI_TEST_COMPILER");if(compiler==null||compiler.isBlank())return;
         Path root=Files.createDirectory(diskRoot.resolve("enum-diagnostics"));Path path=root.resolve("main.ghi");
-        String valid="namespace main\nenum Status string {Pending = \"pending\", Done = \"done\",}\n"
+        Files.writeString(path.resolveSibling("status.ghi"),"namespace main\nenum Status string {Pending = \"pending\", Done = \"done\",}\n");
+        String valid="namespace main\n"
             +"func consume(value string){}\nfunc main(){consume(Status.Pending)}\n";
         Files.writeString(path,valid);
         var annotator=new GhiExternalAnnotator();
         var validProblems=annotator.doAnnotate(new GhiExternalAnnotator.Input(compiler,root,path,valid,0));
         assertTrue(validProblems.toString(),validProblems.isEmpty());
-        String invalid="namespace main\nenum Status string {Pending = \"pending\", Done = \"done\",}\n"
+        String invalid="namespace main\n"
             +"func main(){Status.Pending = \"changed\"}\n";
         Files.writeString(path,invalid);
         var problems=annotator.doAnnotate(new GhiExternalAnnotator.Input(compiler,root,path,invalid,0));
@@ -689,7 +770,7 @@ public class GhiIdeTest extends BasePlatformTestCase {
         assertTrue(completed.stream().anyMatch(symbol->symbol.name.equals("read")));
     }
     public void testImportedEmbeddedConstraintHintAndMethodValue(){
-        var library=myFixture.addFileToProject("contracts/types.ghi","namespace contracts\ninterface Reader[V any] {func read(value V) V}\ninterface Identifiable {func id() int}\ntype Readable[V any] interface {Identifiable; Reader[V]}\n");
+        var library=myFixture.addFileToProject("contracts/types.ghi","namespace contracts\npublic interface Reader[V any] {func read(value V) V}\npublic interface Identifiable {func id() int}\npublic type Readable[V any] interface {Identifiable; Reader[V]}\n");
         String source="namespace main\nimport contracts.Readable as Contract\n"
             +"func use[T Contract[int]](item T){item.id();item.read(1);fn:=item.read;fn(2)}\n";
         var file=myFixture.configureByText("imported-embedded.ghi",source);var model=GhiSymbols.forFile(file);
@@ -762,7 +843,11 @@ public class GhiIdeTest extends BasePlatformTestCase {
         assertTrue(file.getText().contains("interface Reader {func fetch()"));assertTrue(file.getText().contains("r.fetch()"));
         assertTrue(file.getText().contains("new File().fetch()"));assertTrue(file.getText().contains("new Different().read()"));
         String compiler=System.getenv("GHI_TEST_COMPILER");if(compiler!=null&&!compiler.isBlank()){
-            Path project=Files.createDirectory(diskRoot.resolve("renamed-structural"));Files.writeString(project.resolve("main.ghi"),file.getText());
+            Path project=Files.createDirectory(diskRoot.resolve("renamed-structural"));String[] lines=file.getText().split("\n",5);
+            Files.writeString(project.resolve("reader.ghi"),"namespace main\n"+lines[1]);
+            Files.writeString(project.resolve("file.ghi"),"namespace main\n"+lines[2]);
+            Files.writeString(project.resolve("different.ghi"),"namespace main\n"+lines[3]);
+            Files.writeString(project.resolve("main.ghi"),"namespace main\n"+lines[4]);
             var process=GhiCommand.create(compiler,project,"check","").withRedirectErrorStream(true).createProcess();
             try{assertTrue(process.waitFor(30,TimeUnit.SECONDS));String output=new String(process.getInputStream().readAllBytes(),java.nio.charset.StandardCharsets.UTF_8);assertEquals(output,0,process.exitValue());}finally{process.destroyForcibly();}
         }
@@ -794,7 +879,7 @@ public class GhiIdeTest extends BasePlatformTestCase {
         var conflicts=new com.intellij.util.containers.MultiMap<com.intellij.psi.PsiElement,String>();new GhiRenameProcessor().findExistingNameConflicts(target,"fetch",conflicts);assertFalse(conflicts.isEmpty());
     }
     public void testSelectedTypeImportBindingHintsAndFileIsolation(){
-        var library=myFixture.addFileToProject("migrations/types.ghi","namespace migrations\nclass Migrator[T any] {public value T\nconstructor(value T){this.value=value}}\ninterface Runner {func run()}\ntype Version int\nfunc helper(){}\nclass Hidden {}\n");
+        var library=myFixture.addFileToProject("migrations/types.ghi","namespace migrations\npublic class Migrator[T any] {public value T\nconstructor(value T){this.value=value}}\npublic interface Runner {func run()}\npublic type Version int\nfunc helper(){}\nclass Hidden {}\n");
         var other=myFixture.addFileToProject("other.ghi","namespace main\nfunc other(){Migrator[string](\"x\")}\n");
         var file=myFixture.configureByText("selected.ghi","namespace main\nimport migrations.Migrator\nimport migrations.Runner\nimport migrations.Version\nfunc use(r ?Runner, v Version){var m ?Migrator[string];m.value}\nfunc main(){new Migrator[string](<caret>\"x\")}\n");
         var model=GhiSymbols.forFile(file);
@@ -812,8 +897,8 @@ public class GhiIdeTest extends BasePlatformTestCase {
         assertEquals(java.util.List.of("value int"),GhiSymbols.forFile(file).callAt(file,myFixture.getCaretOffset()).symbol().parameters);
     }
     public void testSelectedImportCompletionAndRename(){
-        var library=myFixture.addFileToProject("migrations/type.ghi","namespace migrations\nclass Migrator {}\ninterface Runner {}\ntype Version int\nfunc helper(){}\n");
-        var unrelated=myFixture.addFileToProject("other/type.ghi","namespace other\nclass Migrator {}\n");
+        var library=myFixture.addFileToProject("migrations/type.ghi","namespace migrations\npublic class Migrator {}\npublic interface Runner {}\npublic type Version int\nfunc helper(){}\n");
+        var unrelated=myFixture.addFileToProject("other/type.ghi","namespace other\npublic class Migrator {}\n");
         var file=myFixture.configureByText("import-complete.ghi","namespace main\nimport migrations.Mig<caret>\n");
         myFixture.completeBasic();assertEquals("namespace main\nimport migrations.Migrator\n",file.getText());
         file=myFixture.configureByText("selected-rename.ghi","namespace main\nimport migrations.Migrator\nfunc main(){new <caret>Migrator();Migrator()} // Migrator\nconst label = \"Migrator\"\n");
@@ -823,8 +908,8 @@ public class GhiIdeTest extends BasePlatformTestCase {
         assertTrue(file.getText().contains("// Migrator"));assertTrue(file.getText().contains("\"Migrator\""));
     }
     public void testSelectedImportAmbiguityAndRenameCapture(){
-        var library=myFixture.addFileToProject("one.ghi","namespace one\nclass Item {}\n");
-        myFixture.addFileToProject("two.ghi","namespace two\nclass Item {}\n");
+        var library=myFixture.addFileToProject("one.ghi","namespace one\npublic class Item {}\n");
+        myFixture.addFileToProject("two.ghi","namespace two\npublic class Item {}\n");
         var file=myFixture.configureByText("ambiguous.ghi","namespace main\nimport one.Item\nimport two.Item\nfunc main(){new Item()}\n");
         var model=GhiSymbols.forFile(file);assertNull(model.resolve(file,file.getText().lastIndexOf("Item")));
         assertFalse(model.complete(file,file.getText().lastIndexOf("Item")).stream().anyMatch(symbol->symbol.name.equals("Item")));
@@ -835,7 +920,7 @@ public class GhiIdeTest extends BasePlatformTestCase {
     }
 
     public void testSelectedImportAliasRenameIsLocal() throws Exception {
-        var library=myFixture.addFileToProject("domain.ghi","namespace domain\nclass User {constructor(name string){}}\n");
+        var library=physicalSource("domain/user.ghi","namespace domain\npublic class User {constructor(name string){}}\n");
         var file=myFixture.configureByText("alias.ghi","namespace main\nimport domain.User as Account\nfunc main(){new <caret>Account(\"x\")}\n");
         var model=GhiSymbols.forFile(file);assertEquals("Account",model.resolve(file,file.getText().lastIndexOf("Account")).getText());
         assertEquals(library,model.resolve(file,file.getText().indexOf("User")).getContainingFile());
@@ -843,10 +928,11 @@ public class GhiIdeTest extends BasePlatformTestCase {
         myFixture.renameElementAtCaret("Member");assertTrue(file.getText(),file.getText().contains("import domain.User as Member"));assertTrue(file.getText().contains("new Member("));assertTrue(library.getText().contains("class User"));
         myFixture.getEditor().getCaretModel().moveToOffset(file.getText().indexOf("User"));myFixture.renameElementAtCaret("Person");
         assertTrue(library.getText().contains("class Person"));assertTrue(file.getText(),file.getText().contains("import domain.Person as Member"));assertTrue(file.getText().contains("new Member("));
-        checkImportedProject("alias-renamed",file.getText(),library.getText());
+        assertEquals("person.ghi",library.getName());
+        checkImportedProject("alias-renamed",file.getText(),library.getText(),library.getName());
     }
     public void testExplicitImportActionsAndCollisionAlias() throws Exception {
-        myFixture.addFileToProject("users.ghi","namespace app.users\nclass User {}\n");
+        myFixture.addFileToProject("users.ghi","namespace app.users\npublic class User {}\n");
         var file=myFixture.configureByText("auto.ghi","namespace main\nfunc main(){new Us<caret>er()}\n");
         var action=new GhiImportIntention.Import();assertTrue(action.isAvailable(getProject(),myFixture.getEditor(),file));action.invoke(getProject(),myFixture.getEditor(),file);
         assertEquals("namespace main\nimport app.users.User\nfunc main(){new User()}\n",file.getText());
@@ -854,11 +940,11 @@ public class GhiIdeTest extends BasePlatformTestCase {
         var shorten=new GhiImportIntention.Shorten();assertTrue(shorten.isAvailable(getProject(),myFixture.getEditor(),file));shorten.invoke(getProject(),myFixture.getEditor(),file);
         assertEquals("namespace main\nimport app.users.User as UsersUser\nclass User {}\nfunc main(){new UsersUser()}\n",file.getText());
         assertNotNull(GhiSymbols.forFile(file).resolve(file,file.getText().lastIndexOf("UsersUser")));
-        checkImportedProject("shortened-import",file.getText(),"namespace app.users\nclass User {}\n");
+        checkImportedProject("shortened-import",file.getText(),"namespace app.users\npublic class User {}\n","user.ghi");
     }
     public void testCompletionAutoImportAndMultipleCandidates(){
-        myFixture.addFileToProject("one/user.ghi","namespace one\nclass User {}\n");
-        myFixture.addFileToProject("two/user.ghi","namespace two\nclass User {}\n");
+        myFixture.addFileToProject("one/user.ghi","namespace one\npublic class User {}\n");
+        myFixture.addFileToProject("two/user.ghi","namespace two\npublic class User {}\n");
         var file=myFixture.configureByText("auto-complete.ghi","namespace main\nfunc main(){new Us<caret>}\n");
         var variants=myFixture.completeBasic();assertNotNull(variants);
         var choices=java.util.Arrays.stream(variants).filter(item->item.getObject() instanceof GhiTypeImports.Choice).toList();assertEquals(2,choices.size());
@@ -867,27 +953,27 @@ public class GhiIdeTest extends BasePlatformTestCase {
         assertEquals("namespace main\nimport two.User\nfunc main(){new User}\n",file.getText());
     }
     public void testImportActionAvoidsShadowedAliasAndTypeParameter() throws Exception {
-        myFixture.addFileToProject("users.ghi","namespace app.users\nclass User {}\n");
+        myFixture.addFileToProject("users.ghi","namespace app.users\npublic class User {}\n");
         var file=myFixture.configureByText("shadowed-import.ghi","namespace main\nimport app.users.User\nfunc use[UsersUser any](){User:=1;_ = User;new app.users.Us<caret>er()}\nfunc main(){new User();use[int]()}\n");
         var action=new GhiImportIntention.Shorten();assertTrue(action.isAvailable(getProject(),myFixture.getEditor(),file));action.invoke(getProject(),myFixture.getEditor(),file);
         assertTrue(file.getText(),file.getText().contains("import app.users.User as UsersUser2"));
         assertTrue(file.getText().contains("_ = User;new UsersUser2()"));assertTrue(file.getText().contains("new User();use[int]()"));
-        checkImportedProject("shadowed-import",file.getText(),"namespace app.users\nclass User {}\n");
+        checkImportedProject("shadowed-import",file.getText(),"namespace app.users\npublic class User {}\n","user.ghi");
     }
     public void testImportedTypeRenameRejectsTypeParameterCapture(){
-        myFixture.addFileToProject("user.ghi","namespace domain\nclass User {}\n");
+        myFixture.addFileToProject("user.ghi","namespace domain\npublic class User {}\n");
         var file=myFixture.configureByText("capture-type-parameter.ghi","namespace main\nimport domain.User\nfunc use[T any](){new User()}\n");
         var target=GhiSymbols.forFile(file).resolve(file,file.getText().lastIndexOf("User"));
         var conflicts=new com.intellij.util.containers.MultiMap<com.intellij.psi.PsiElement,String>();new GhiRenameProcessor().findExistingNameConflicts(target,"T",conflicts);assertFalse(conflicts.isEmpty());
     }
     public void testImportInsertionPreservesCommentsAndRawStrings(){
-        myFixture.addFileToProject("user.ghi","namespace users\nclass User {}\n");
+        myFixture.addFileToProject("user.ghi","namespace users\npublic class User {}\n");
         var file=myFixture.configureByText("literal.ghi","namespace main // heading\nconst sample = `first\nimport fake.Trap\nlast`\nfunc main(){new users.Us<caret>er()}\n");
         var action=new GhiImportIntention.Shorten();assertTrue(action.isAvailable(getProject(),myFixture.getEditor(),file));action.invoke(getProject(),myFixture.getEditor(),file);
         assertEquals("namespace main // heading\nimport users.User\nconst sample = `first\nimport fake.Trap\nlast`\nfunc main(){new User()}\n",file.getText());
     }
     public void testSelectedImportsDoNotLeakIntoMemberCompletion(){
-        myFixture.addFileToProject("models.ghi","namespace models\nclass Box {public value string}\ninterface Reader {}\n");
+        myFixture.addFileToProject("models.ghi","namespace models\npublic class Box {public value string}\npublic interface Reader {}\n");
         var file=myFixture.configureByText("member-imports.ghi","namespace main\nimport models.Box\nimport models.Reader as Contract\nfunc main(){box:=new Box();box.<caret>}\n");
         var names=GhiSymbols.forFile(file).complete(file,myFixture.getCaretOffset()).stream().map(symbol->symbol.name).toList();
         assertEquals(java.util.List.of("value"),names);
@@ -896,12 +982,12 @@ public class GhiIdeTest extends BasePlatformTestCase {
     }
     public void testUnifiedNamespaceAndSelectedTypeImports(){
         var http=myFixture.addFileToProject("presentation/httpapi/api.ghi","namespace presentation.httpapi\n"
-            +"class Handler {constructor(port int){}}\nfunc serve(address string){}\n");
+            +"public class Handler {constructor(port int){}}\npublic func serve(address string){}\n");
         var config=myFixture.addFileToProject("infrastructure/config/config.ghi","namespace infrastructure.config\n"
-            +"class Settings {}\nfunc load() Settings{return new Settings()}\n");
-        var models=myFixture.addFileToProject("models/model.ghi","namespace models\nclass Record {}\n");
+            +"public class Settings {}\npublic func load() Settings{return new Settings()}\n");
+        var models=myFixture.addFileToProject("models/model.ghi","namespace models\npublic class Record {}\n");
         var service=myFixture.addFileToProject("application/tasks/service.ghi","namespace application.tasks\n"
-            +"class Service {constructor(name string){}}\n");
+            +"public class Service {constructor(name string){}}\n");
         var file=myFixture.configureByText("unified-imports.ghi","namespace main\n"
             +"import presentation.httpapi\nimport infrastructure.config as cfg\n"
             +"import models\nimport application.tasks.Service as TaskService\n"
@@ -933,8 +1019,8 @@ public class GhiIdeTest extends BasePlatformTestCase {
         assertTrue(config.getText().contains("namespace infrastructure.config"));
     }
     public void testUnifiedImportAmbiguousPathHasNoBinding(){
-        myFixture.addFileToProject("task/type.ghi","namespace application.tasks\nclass Service {}\n");
-        myFixture.addFileToProject("task/namespace.ghi","namespace application.tasks.Service\nclass Runner {}\n");
+        myFixture.addFileToProject("task/type.ghi","namespace application.tasks\npublic class Service {}\n");
+        myFixture.addFileToProject("task/namespace.ghi","namespace application.tasks.Service\npublic class Runner {}\n");
         var file=myFixture.configureByText("ambiguous-unified.ghi","namespace main\nimport application.tasks.Service\n"
             +"func main(){new Service()}\n");
         var model=GhiSymbols.forFile(file);
@@ -947,7 +1033,7 @@ public class GhiIdeTest extends BasePlatformTestCase {
             .anyMatch(symbol->symbol.name.equals("Service")));
     }
     public void testLegacyQuotedGhiImportDoesNotBind(){
-        myFixture.addFileToProject("legacy/library.ghi","namespace legacy.library\nclass Item {}\n");
+        myFixture.addFileToProject("legacy/library.ghi","namespace legacy.library\npublic class Item {}\n");
         var file=myFixture.configureByText("legacy-import.ghi","namespace main\nimport lib \"legacy.library\"\n"
             +"func main(){new lib.Item()}\n");
         assertNull(GhiSymbols.forFile(file).resolve(file,file.getText().indexOf("lib.Item")+4));
@@ -1065,10 +1151,10 @@ public class GhiIdeTest extends BasePlatformTestCase {
         assertEquals(model.resolve(file,closure.indexOf("suffix string")),model.resolve(file,closure.lastIndexOf("return suffix")+7));
     }
     public void testExcludedInstalledPackageNavigationHintsAndAutoImport(){
-        var library=myFixture.addFileToProject(".ghi/packages/acme.lib/types.ghi","namespace acme.lib\nclass Widget {public value string\nconstructor(name string){this.value=name}\npublic func run(count int){}}\nclass Wider {}\n");
-        myFixture.addFileToProject(".ghi/packages/acme.lib/tests/trap.ghi","namespace acme.lib\nclass TestTrap {}\n");
-        myFixture.addFileToProject(".ghi/packages/acme.lib/vendor/trap.ghi","namespace acme.lib\nclass VendorTrap {}\n");
-        myFixture.addFileToProject(".ghi/packages/stale.lib/types.ghi","namespace stale.lib\nclass Stale {}\n");
+        var library=myFixture.addFileToProject(".ghi/packages/acme.lib/types.ghi","namespace acme.lib\npublic class Widget {public value string\nconstructor(name string){this.value=name}\npublic func run(count int){}}\npublic class Wider {}\n");
+        myFixture.addFileToProject(".ghi/packages/acme.lib/tests/trap.ghi","namespace acme.lib\npublic class TestTrap {}\n");
+        myFixture.addFileToProject(".ghi/packages/acme.lib/vendor/trap.ghi","namespace acme.lib\npublic class VendorTrap {}\n");
+        myFixture.addFileToProject(".ghi/packages/stale.lib/types.ghi","namespace stale.lib\npublic class Stale {}\n");
         myFixture.addFileToProject("mojave.lock","{\"version\":1,\"packages\":[{\"namespace\":\"acme.lib\"}]}");
         excludeCache(library);
         var file=myFixture.configureByText("installed.ghi","namespace main\nimport acme.lib as lib\nimport acme.lib.Widget as MyWidget\nfunc main(){w:=new lib.Widget(\"x\");w.<caret>run(2);new MyWidget(\"y\")}\n");
@@ -1092,9 +1178,9 @@ public class GhiIdeTest extends BasePlatformTestCase {
     }
     public void testOwnerQualifiedInstalledPackagesWithSameBasename(){
         var first=myFixture.addFileToProject(".ghi/packages/arm092.migrations/migrator.ghi",
-            "namespace arm092.migrations\nclass Migrator {constructor(source string){} public func run() {}}\n");
+            "namespace arm092.migrations\npublic class Migrator {constructor(source string){} public func run() {}}\n");
         var second=myFixture.addFileToProject(".ghi/packages/someone.migrations/migrator.ghi",
-            "namespace someone.migrations\nclass Migrator {constructor(version int){} public func run() {}}\n");
+            "namespace someone.migrations\npublic class Migrator {constructor(version int){} public func run() {}}\n");
         myFixture.addFileToProject("mojave.lock","{\"version\":1,\"packages\":["
             +"{\"identity\":\"arm092/migrations\",\"namespace\":\"arm092.migrations\"},"
             +"{\"identity\":\"someone/migrations\",\"namespace\":\"someone.migrations\"}]}");
@@ -1129,8 +1215,8 @@ public class GhiIdeTest extends BasePlatformTestCase {
         assertEquals(second,GhiSymbols.forFile(file).type("MigrationsMigrator",file).file);
     }
     public void testInstalledLockRefreshAndReadOnlyRename(){
-        var library=myFixture.addFileToProject(".ghi/packages/acme.lib/types.ghi","namespace acme.lib\nclass Widget {public func run(count int){}}\n");
-        var next=myFixture.addFileToProject(".ghi/packages/next.lib/types.ghi","namespace next.lib\nclass Next {}\n");
+        var library=myFixture.addFileToProject(".ghi/packages/acme.lib/types.ghi","namespace acme.lib\npublic class Widget {public func run(count int){}}\n");
+        var next=myFixture.addFileToProject(".ghi/packages/next.lib/types.ghi","namespace next.lib\npublic class Next {}\n");
         var lock=myFixture.addFileToProject("mojave.lock","{\"version\":1,\"packages\":[{\"namespace\":\"acme.lib\"}]}");
         excludeCache(library);
         var file=myFixture.configureByText("locked.ghi","namespace main\nimport acme.lib.Widget as LocalWidget\nclass Worker extends LocalWidget {public override func run(count int){}}\nfunc main(){new LocalWidget().run(1)}\n");
@@ -1167,7 +1253,7 @@ public class GhiIdeTest extends BasePlatformTestCase {
         assertFalse(paths.toString(),paths.contains("acme.lib.Widget"));assertTrue(paths.toString(),paths.contains("next.lib.Next"));
         com.intellij.openapi.command.WriteCommandAction.runWriteCommandAction(getProject(),()->{
             var document=com.intellij.psi.PsiDocumentManager.getInstance(getProject()).getDocument(next);
-            assertNotNull(document);document.setText("namespace next.lib\nclass Updated {}\n");
+            assertNotNull(document);document.setText("namespace next.lib\npublic class Updated {}\n");
             com.intellij.psi.PsiDocumentManager.getInstance(getProject()).commitDocument(document);
         });
         paths=GhiTypeImports.candidates(file,null).stream().map(GhiTypeImports.Choice::path).toList();
@@ -1190,7 +1276,7 @@ public class GhiIdeTest extends BasePlatformTestCase {
         assertFalse(GhiTypeImports.candidates(file,null).stream().anyMatch(choice->choice.path().equals("acme.lib.Widget")));
     }
     public void testNestedManifestDoesNotInheritAncestorPackages(){
-        myFixture.addFileToProject(".ghi/packages/acme.lib/types.ghi","namespace acme.lib\nclass Widget {}\n");
+        myFixture.addFileToProject(".ghi/packages/acme.lib/types.ghi","namespace acme.lib\npublic class Widget {}\n");
         myFixture.addFileToProject("mojave.lock","{\"version\":1,\"packages\":[{\"namespace\":\"acme.lib\"}]}");
         myFixture.addFileToProject("nested/mojave.json","{\"version\":1,\"dependencies\":{}}");
         var file=myFixture.addFileToProject("nested/main.ghi","namespace main\nfunc main(){new Widget()}\n");
@@ -1200,7 +1286,7 @@ public class GhiIdeTest extends BasePlatformTestCase {
     }
     public void testInstalledSourceUsesConsumingLock(){
         var library=myFixture.addFileToProject(".ghi/packages/acme.lib/types.ghi","namespace acme.lib\nimport next.lib as next\nfunc use(){new next.Next()}\n");
-        var target=myFixture.addFileToProject(".ghi/packages/next.lib/types.ghi","namespace next.lib\nclass Next {}\n");
+        var target=myFixture.addFileToProject(".ghi/packages/next.lib/types.ghi","namespace next.lib\npublic class Next {}\n");
         myFixture.addFileToProject(".ghi/packages/acme.lib/mojave.json","{\"version\":1,\"dependencies\":{}}");
         myFixture.addFileToProject(".ghi/packages/acme.lib/mojave.lock","{broken");
         myFixture.addFileToProject("mojave.lock","{\"version\":1,\"packages\":[{\"namespace\":\"acme.lib\"},{\"namespace\":\"next.lib\"}]}");
@@ -1234,7 +1320,7 @@ public class GhiIdeTest extends BasePlatformTestCase {
         var type=com.intellij.xdebugger.XDebuggerUtil.getInstance().findBreakpointType(GhiBreakpointType.class);
         var manager=com.intellij.xdebugger.XDebuggerManager.getInstance(getProject());
         var points=new java.util.ArrayList<com.intellij.xdebugger.breakpoints.XLineBreakpoint<GhiBreakpointType.Properties>>();
-        String[] paths={"application/service.ghi","application/service.ghi","httpapi/router.ghi","storage/repository.ghi","httpapi/router.ghi"};
+        String[] paths={"application/service.ghi","application/service_helpers.ghi","httpapi/router.ghi","storage/repository.ghi","httpapi/router.ghi"};
         String[] markers={"value = title(check, value)","throw failure","\"fields\": err.violations","throw new domain.NotFound()","\"error\": err.message"};
         int[] lines=new int[paths.length];
         // The NotFound catch has its own inherited message field, distinct from BadRequest.
@@ -1299,7 +1385,7 @@ public class GhiIdeTest extends BasePlatformTestCase {
             var values=debugChildren(session.getSuspendContext().getActiveExecutionStack().getTopFrame());
             assertTrue(debugDisplay(debugValue(values,"value")).contains("Debugger request"));
             assertNotNull(debugValue(debugChildren(debugValue(values,"this")),"repository"));
-            assertTrue(journalFrame(session).contains("journal.application.Service.Create"));
+            assertTrue(journalFrame(session).contains("application.Service.Create"));
             session.stepOver(false);journalStop(session,root.resolve(paths[0]),lines[0]+1);
             session.resume();assertEquals(201,valid.get(15,TimeUnit.SECONDS).statusCode());
             var invalid=journalPost(http,base,token,"{\"title\":\"\"}");
@@ -1355,7 +1441,7 @@ public class GhiIdeTest extends BasePlatformTestCase {
     }
     public void testLiveGhiDebuggerStopsAndStepsOnSource() throws Exception {
         String compiler=System.getenv("GHI_TEST_COMPILER");if(compiler==null||compiler.isBlank())return;
-        String source="namespace main\nimport time \"go:time\"\nclass Counter {\n public value int\n constructor(value int){this.value=value}\n public func add(amount int) int {\n  this.value += amount\n  return this.value\n }\n}\nfunc main() {\n counter := new Counter(7)\n answer := counter.add(5)\n println(answer)\n try {\n  throw new Exception(\"debug exception\")\n } catch err Exception {\n  println(err.message)\n  println(err.code)\n }\n count := 0\n for {\n  time.Sleep(200 * time.Millisecond)\n  count += 1\n }\n}\n";
+        String source="namespace main\nimport time \"go:time\"\nfunc main() {\n counter := new Counter(7)\n answer := counter.add(5)\n println(answer)\n try {\n  throw new Exception(\"debug exception\")\n } catch err Exception {\n  println(err.message)\n  println(err.code)\n }\n count := 0\n for {\n  time.Sleep(200 * time.Millisecond)\n  count += 1\n }\n}\n";
         Path root=diskRoot;Path sourceFile=root.resolve("main.ghi");Files.writeString(sourceFile,source);
         var virtual=com.intellij.openapi.vfs.LocalFileSystem.getInstance().refreshAndFindFileByNioFile(sourceFile);assertNotNull(virtual);
         com.intellij.openapi.application.WriteAction.run(()->{
@@ -1365,11 +1451,14 @@ public class GhiIdeTest extends BasePlatformTestCase {
         myFixture.configureFromExistingVirtualFile(virtual);
         var file=com.intellij.psi.PsiManager.getInstance(getProject()).findFile(virtual);assertNotNull(file);
         var settings=GhiSettings.get(getProject()).getState();settings.executable=compiler;settings.directory=root.toString();
-        int line=source.substring(0,source.indexOf("this.value += amount")).split("\n",-1).length-1;
+        String counter="namespace main\nclass Counter {\n public value int\n constructor(value int){this.value=value}\n public func add(amount int) int {\n  this.value += amount\n  return this.value\n }\n}\n";
+        var counterFile=com.intellij.openapi.vfs.LocalFileSystem.getInstance().refreshAndFindFileByNioFile(Files.writeString(root.resolve("counter.ghi"),counter));
+        assertNotNull(counterFile);
+        int line=counter.substring(0,counter.indexOf("this.value += amount")).split("\n",-1).length-1;
         var type=com.intellij.xdebugger.XDebuggerUtil.getInstance().findBreakpointType(GhiBreakpointType.class);
         assertNotNull(type);assertTrue(type.canPutAt(file.getVirtualFile(),line,getProject()));
         var manager=com.intellij.xdebugger.XDebuggerManager.getInstance(getProject());
-        var breakpoint=manager.getBreakpointManager().addLineBreakpoint(type,file.getVirtualFile().getUrl(),line,type.createBreakpointProperties(file.getVirtualFile(),line));
+        var breakpoint=manager.getBreakpointManager().addLineBreakpoint(type,counterFile.getUrl(),line,type.createBreakpointProperties(counterFile,line));
         int callLine=source.substring(0,source.indexOf("answer := counter.add(5)")).split("\n",-1).length-1;
         var callBreakpoint=manager.getBreakpointManager().addLineBreakpoint(type,file.getVirtualFile().getUrl(),callLine,type.createBreakpointProperties(file.getVirtualFile(),callLine));
         int catchLine=source.substring(0,source.indexOf("println(err.message)")).split("\n",-1).length-1;
@@ -1398,7 +1487,7 @@ public class GhiIdeTest extends BasePlatformTestCase {
                 Thread.sleep(50);
             }
             assertTrue("Step into did not stop",session.isSuspended());
-            assertEquals(file.getVirtualFile(),session.getCurrentPosition().getFile());
+            assertEquals(counterFile,session.getCurrentPosition().getFile());
             assertEquals(line-1,session.getCurrentPosition().getLine());
             session.stepOver(false);
             while(System.currentTimeMillis()<deadline){
@@ -1581,10 +1670,13 @@ public class GhiIdeTest extends BasePlatformTestCase {
         });
         assertTrue(com.intellij.openapi.roots.ProjectFileIndex.getInstance(getProject()).isExcluded(cache));
     }
-    private void checkImportedProject(String name,String source,String library) throws Exception {
+    private void checkImportedProject(String name,String source,String library,String filename) throws Exception {
         String compiler=System.getenv("GHI_TEST_COMPILER");if(compiler==null||compiler.isBlank())return;
-        Path project=Files.createDirectory(diskRoot.resolve(name));Files.writeString(project.resolve("main.ghi"),source);
-        Path dependency=Files.createDirectory(project.resolve("library"));Files.writeString(dependency.resolve("types.ghi"),library);
+        Path project=Files.createDirectory(diskRoot.resolve(name));
+        if(source.contains("class User {}"))Files.writeString(project.resolve("user.ghi"),"namespace main\nclass User {}\n");
+        Files.writeString(project.resolve("main.ghi"),source.replace("class User {}\n",""));
+        Path dependency=Files.createDirectories(project.resolve(library.lines().findFirst().orElseThrow().substring(10).replace('.','/')));
+        Files.writeString(dependency.resolve(filename),library);
         var process=GhiCommand.create(compiler,project,"check","").withRedirectErrorStream(true).createProcess();
         try{assertTrue(process.waitFor(30,TimeUnit.SECONDS));String output=new String(process.getInputStream().readAllBytes(),java.nio.charset.StandardCharsets.UTF_8);assertEquals(output,0,process.exitValue());}finally{process.destroyForcibly();}
     }

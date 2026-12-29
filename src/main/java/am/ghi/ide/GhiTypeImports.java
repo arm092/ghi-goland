@@ -13,7 +13,7 @@ final class GhiTypeImports {
     static List<Choice> candidates(PsiFile file,String name){
         var model=GhiSymbols.forFile(file);List<Choice> result=new ArrayList<>();
         for(var symbol:model.symbols)if(Set.of("class","interface","type","enum").contains(symbol.kind)&&symbol.scope.parent==null
-            &&(name==null||symbol.name.equals(name))){
+            &&model.namespaceAccessible(symbol,file)&&(name==null||symbol.name.equals(name))){
             String namespace=model.sources.get(symbol.file).namespace;
             if(!namespace.isEmpty())result.add(new Choice(symbol,namespace+"."+symbol.name));
         }

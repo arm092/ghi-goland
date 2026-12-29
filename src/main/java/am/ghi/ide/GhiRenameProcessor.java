@@ -10,9 +10,18 @@ public final class GhiRenameProcessor extends RenamePsiElementProcessor {
         PsiElement target=GhiSymbols.forFile(element.getContainingFile()).resolve(element.getContainingFile(),element.getTextOffset());
         return target instanceof GhiIdentifier?target:null;
     }
+    private static String typeFile(String name){
+        return name.replaceAll("([A-Z]+)([A-Z][a-z])","$1_$2")
+            .replaceAll("([a-z0-9])([A-Z])","$1_$2").toLowerCase(java.util.Locale.ROOT)+".ghi";
+    }
     @Override public void prepareRenaming(@NotNull PsiElement element,@NotNull String newName,@NotNull Map<PsiElement,String> renames){
         var model=GhiSymbols.forFile(element.getContainingFile());var target=model.symbolAt(element.getContainingFile(),element.getTextOffset());
-        if(target!=null&&!GhiDependencies.installed(target.file))for(var member:model.methodFamily(target))if(member.psi()!=null&&!GhiDependencies.installed(member.file))renames.put(member.psi(),newName);
+        if(target==null||GhiDependencies.installed(target.file))return;
+        if(java.util.Set.of("class","interface","enum","type").contains(target.kind)
+            &&target.scope.parent==null&&target.file.getName().equals(typeFile(target.name))
+            &&!GhiSymbols.testSource(model.sources.get(target.file))&&!typeFile(newName).equals(target.file.getName()))
+            renames.put(target.file,typeFile(newName));
+        for(var member:model.methodFamily(target))if(member.psi()!=null&&!GhiDependencies.installed(member.file))renames.put(member.psi(),newName);
     }
     @Override public void findExistingNameConflicts(@NotNull PsiElement element,@NotNull String newName,@NotNull com.intellij.util.containers.MultiMap<PsiElement,String> conflicts){
         var model=GhiSymbols.forFile(element.getContainingFile());var target=model.symbolAt(element.getContainingFile(),element.getTextOffset());

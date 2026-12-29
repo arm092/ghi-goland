@@ -5,7 +5,7 @@ GoLand support for the [Ghi programming language](https://github.com/arm092/ghi)
 ## Requirements
 
 - GoLand 2025.1 or newer (platform build 251+) with its bundled Go plugin.
-- [Ghi compiler v0.2.2 or newer](https://github.com/arm092/ghi/releases) for build, run, formatting, diagnostics, and debugging actions.
+- [Ghi compiler v1.0.0 or newer](https://github.com/arm092/ghi/releases) for build, run, formatting, diagnostics, and debugging actions.
 
 GoLand 2025.1 bundles a Delve version whose Go version check rejects the Go 1.26 binaries required by Ghi. The plugin disables that check for its debug action; debugging was tested on GoLand 2025.1 and 2026.2.
 
@@ -13,7 +13,26 @@ GoLand 2025.1 bundles a Delve version whose Go version check rejects the Go 1.26
 
 The plugin has a [JetBrains Marketplace listing](https://plugins.jetbrains.com/plugin/34508-ghi). Versions become available there after Marketplace review.
 
-To install directly, download the [v0.1.11 ZIP](https://github.com/arm092/ghi-goland/releases/download/v0.1.11/ghi-goland-0.1.11.zip) and use **Settings → Plugins → Install Plugin from Disk**. Configure the compiler executable and project directory under **Settings → Languages & Frameworks → Ghi**.
+To install directly, download the [v1.0.0 ZIP](https://github.com/arm092/ghi-goland/releases/download/v1.0.0/ghi-goland-1.0.0.zip) and use **Settings → Plugins → Install Plugin from Disk**. Configure the compiler executable and project directory under **Settings → Languages & Frameworks → Ghi**.
+
+## Ghi 1.0 projects
+
+A declaration at namespace scope is private by default. Only an explicit `public` makes it available to another namespace, even if its name starts with an uppercase letter. Parent and child namespaces are separate. Navigation, completion and auto-import follow this rule. Use `protected` only for class members.
+
+Match the namespace to the directory. Use `main` at the project root and `app.users` in `app/users/`. Installed packages start with their registered namespace. Name source files in snake_case. Put each production type in its own file, such as `UserService` in `user_service.ghi`. Renaming a production type also renames its matching file. Keep free functions, constants and variables in separate files. The compiler checks these rules.
+
+Under `tests/`, files may mix declarations and contain multiple types. Filename and namespace rules still apply. Use `import ghi.test` for completion of built-in test helpers such as `test.Equal`, `test.Request` and `test.NewFactory`. No package installation is needed.
+
+## Quality
+
+Open **Tools → Ghi → Quality**. Each action saves open documents and runs in the configured project directory. Review the diff with **Preview Fixes** before applying changes.
+
+| Action | Command | Effect |
+| --- | --- | --- |
+| Lint Project | `ghi lint` | Report findings without applying fixes |
+| Preview Fixes | `ghi fix --dry-run --diff` | Show proposed changes |
+| Apply Fixes and Format | `ghi fix --diff` | Write safe edits and format files |
+| Apply Fixes and Lint | `ghi quality --diff` | Write fixes and report remaining findings |
 
 ## Editor diagnostics and completion
 
@@ -29,7 +48,7 @@ Member completion follows explicitly declared types and simple constructor, func
 
 ### Abstract and static members
 
-With Ghi 1.1.0 or newer, the plugin recognizes `abstract class`, bodyless abstract method signatures, static methods and explicitly typed static fields. Class-qualified completion offers static members, including inherited members; instance completion offers instance members. Navigation follows inherited static members to their declaring class, and parameter hints substitute generic arguments. Static methods are excluded from instance override and structural-interface rename families. Abstract classes are omitted from `new` completion. The words `abstract` and `static` remain available as ordinary identifiers outside modifier positions.
+The plugin recognizes `abstract class`, bodyless abstract method signatures, static methods and explicitly typed static fields. Class-qualified completion offers static members, including inherited members; instance completion offers instance members. Navigation follows inherited static members to their declaring class, and parameter hints substitute generic arguments. Static methods are excluded from instance override and structural-interface rename families. Abstract classes are omitted from `new` completion. The words `abstract` and `static` remain available as ordinary identifiers outside modifier positions.
 
 ### Expression type hover
 
@@ -71,7 +90,7 @@ The repository includes a Gradle wrapper. Use a Java 21 runtime and run:
 ./gradlew test buildPlugin verifyPlugin
 ```
 
-On Windows, use `gradlew.bat`. You can set `-PlocalIde=/path/to/GoLand` to build and verify against an installed IDE without downloading one. Full integration tests use `GHI_TEST_COMPILER` for the compiler executable, `GHI_TEST_GO_ROOT` for the Go installation, and `GOMODCACHE` for the Go module cache.
+On Windows, use `gradlew.bat`. You can set `-PlocalIde=/path/to/GoLand` to build and verify against an installed IDE without downloading one. Compiler integration tests use `GHI_TEST_COMPILER` for the compiler executable, `GHI_TEST_GO_ROOT` for the Go installation, and `GOMODCACHE` for the Go module cache. Set GHI_TEST_FEATURE_COMPILER and GHI_TEST_HOVER_COMPILER to the same executable for abstract member and hover checks.
 
 Set `GHI_TEST_REQUEST_JOURNAL` to a Request Journal checkout with its Mojave dependencies installed to enable `testLiveRequestJournalDebugger`. The test copies the consumer into a temporary directory and runs there with free local ports and a separate database.
 

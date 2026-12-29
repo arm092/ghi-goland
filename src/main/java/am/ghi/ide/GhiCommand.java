@@ -20,7 +20,13 @@ final class GhiCommand {
         return Files.isRegularFile(installed)?installed.toString():windows?"ghi.exe":"ghi";
     }
     static GeneralCommandLine create(String executable,Path directory,String operation,String arguments){
-        List<String> command=new ArrayList<>(List.of(executable,operation,directory.toString()));
+        List<String> command=new ArrayList<>(List.of(executable));
+        switch(operation){
+            case "preview" -> command.addAll(List.of("fix","--dry-run","--diff"));
+            case "quality","fix" -> command.addAll(List.of(operation,"--diff"));
+            default -> command.add(operation);
+        }
+        command.add(directory.toString());
         if(operation.equals("run") && !arguments.isBlank()){
             command.add("--");command.addAll(ParametersListUtil.parse(arguments));
         }

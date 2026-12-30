@@ -11,9 +11,7 @@ public final class GhiParserDefinition implements ParserDefinition {
     static final IElementType NAME=new IElementType("NAME",GhiLanguage.INSTANCE);
     private static final IFileElementType FILE=new IFileElementType(GhiLanguage.INSTANCE);
     public Lexer createLexer(Project project){return new GhiLexer();}
-    public PsiParser createParser(Project project){return (root,builder)->{
-        var mark=builder.mark();while(!builder.eof()){if(builder.getTokenType()==GhiLexer.IDENTIFIER){var name=builder.mark();builder.advanceLexer();name.done(NAME);}else builder.advanceLexer();}mark.done(root);return builder.getTreeBuilt();
-    };}
+    public PsiParser createParser(Project project){return new GhiParser();}
     public IFileElementType getFileNodeType(){return FILE;}
     public TokenSet getCommentTokens(){return TokenSet.create(GhiLexer.COMMENT);}
     public TokenSet getStringLiteralElements(){return TokenSet.create(GhiLexer.STRING);}

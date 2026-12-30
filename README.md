@@ -13,9 +13,11 @@ GoLand 2025.1 bundles a Delve version whose Go version check rejects the Go 1.26
 
 The plugin has a [JetBrains Marketplace listing](https://plugins.jetbrains.com/plugin/34508-ghi). Versions become available there after Marketplace review.
 
-To install directly, download the [v1.0.0 ZIP](https://github.com/arm092/ghi-goland/releases/download/v1.0.0/ghi-goland-1.0.0.zip) and use **Settings → Plugins → Install Plugin from Disk**. Configure the compiler executable and project directory under **Settings → Languages & Frameworks → Ghi**.
+To install directly, download the [v1.1.0 ZIP](https://github.com/arm092/ghi-goland/releases/download/v1.1.0/ghi-goland-1.1.0.zip) and use **Settings → Plugins → Install Plugin from Disk**. Configure the compiler executable and project directory under **Settings → Languages & Frameworks → Ghi**.
 
-## Ghi 1.0 projects
+Use Ghi 1.1.0 or newer for the built-in `ghi.test` helpers and the Quality menu. With Ghi 1.0.0, use the native `go:testing` package.
+
+## Ghi projects
 
 A declaration at namespace scope is private by default. Only an explicit `public` makes it available to another namespace, even if its name starts with an uppercase letter. Parent and child namespaces are separate. Navigation, completion and auto-import follow this rule. Use `protected` only for class members.
 
@@ -35,6 +37,19 @@ Open **Tools → Ghi → Quality**. Each action saves open documents and runs in
 | Apply Fixes and Lint | `ghi quality --diff` | Write fixes and report remaining findings |
 
 ## Editor diagnostics and completion
+
+Navigation and rename recognize typed catch variables, range bindings, multiple short declarations and named results. Completion includes inherited exception fields, `GoError.cause`, and `Make()` and `Many(n)` on values returned by `test.NewFactory`. Explicit `test.FixtureJSON[User]` calls expose members of `User`.
+
+The parser groups blocks, parentheses and brackets even in incomplete files. The symbol model caches immutable tokens per file and indexes declarations by scope. It infers range elements for simple, explicitly typed slices. Complex collection expressions and individual tuple result types still need compiler analysis.
+
+| Ghi feature | Editor support | Remaining limits |
+| --- | --- | --- |
+| Classes, namespaces and imports | Navigation, visibility, type imports, generics and rename | Ambiguous structural method families can block rename |
+| Exceptions | Catch-local bindings, inherited fields and stack frame completion | No debugger expression evaluation or breakpoint conditions |
+| Range and multiple declarations | Scoped range names, slice element members and named function results | No general inference for map, channel or tuple elements |
+| Match and ternary expressions | Highlighting, compiler diagnostics and checked type hover | No local inference across arbitrary branches |
+| Native Go and concurrency | Go package completion, diagnostics and race tests | Channel operations and select clauses rely on compiler checks for typing |
+| Built-in testing | Helper names, factory methods and explicitly typed JSON fixtures | Factory inference covers simple builder results |
 
 Saved files use the compiler's project check. For an unsaved buffer, the plugin sends the editor text to `ghi check --stdin --filename` and leaves the file on disk untouched. The buffer must belong to an existing production `.ghi` file in the configured project; new files without a disk path and excluded test files are outside this mode. Diagnostics are discarded if the buffer changes while the check runs.
 

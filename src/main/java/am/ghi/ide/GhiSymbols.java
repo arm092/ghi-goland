@@ -5,14 +5,20 @@ import com.intellij.psi.search.*;
 import com.intellij.openapi.project.DumbService;
 import com.intellij.psi.util.PsiTreeUtil;
 import java.util.*;
+import static am.ghi.ide.GhiRuntimeSymbols.*;
 
 /** Tolerant source model. Offsets always refer to PSI text, including unsaved edits. */
 final class GhiSymbols {
     record Token(String text, int start, int end, boolean identifier) {}
     static final class Scope {
-        int start, end; Scope parent; Symbol owner;
+        final int start, end;
+        final Scope parent;
+        Symbol owner;
+        boolean contains(int offset) { return start<=offset && offset<end; }
+        final Map<String,List<Symbol>> names=new HashMap<>();
+        void add(Symbol symbol){names.computeIfAbsent(symbol.name,key->new ArrayList<>()).add(symbol);}
+        List<Symbol> lookup(String name){return names.getOrDefault(name,List.of());}
         Scope(int start, int end, Scope parent) { this.start=start; this.end=end; this.parent=parent; }
-        boolean contains(int offset) { return start<=offset && offset<=end; }
     }
     static final class Symbol {
         String name, kind, type="", base="", visibility="public", importNamespace="", resultSignature=""; int offset, initializer=-1;
@@ -26,14 +32,39 @@ final class GhiSymbols {
         PsiElement psi() { if(external!=null)return external;if(offset<0)return null;return PsiTreeUtil.getParentOfType(file.findElementAt(offset),GhiIdentifier.class,false); }
     }
     static final class Source {
-        PsiFile file; String namespace=""; List<Token> tokens=new ArrayList<>();
+        final PsiFile file;
+        final List<Token> tokens;
+        String namespace="";
         List<Scope> scopes=new ArrayList<>(); Map<Integer,Symbol> declarations=new HashMap<>(), arrows=new HashMap<>(); Set<Integer> importPathTokens=new HashSet<>(); Map<Integer,Symbol> selectedPaths=new HashMap<>();
         List<PendingImport> pendingImports=new ArrayList<>();
-        Source(PsiFile file) { this.file=file; }
+        Source(PsiFile file) {
+            this.file=file;
+            var syntax=GhiSyntax.of(file);
+            tokens=syntax.tokens();
+            scopes.add(new Scope(0,file.getTextLength(),null));
+            for(var block:syntax.blocks()){
+                scopes.add(new Scope(block.start(),block.end(),scopes.get(block.parent())));
+            }
+        }
+        int tokenIndex(int offset){
+            int lo=0,hi=tokens.size();
+            while(lo<hi){
+                int mid=(lo+hi)>>>1;
+                if(tokens.get(mid).end<=offset)lo=mid+1;
+                else hi=mid;
+            }
+            return lo;
+        }
         Scope scope(int offset) {
-            Scope result=scopes.getFirst();
-            for(Scope scope:scopes)if(scope.contains(offset)&&scope.start>=result.start)result=scope;
-            return result;
+            int lo=0,hi=scopes.size();
+            while(lo+1<hi){
+                int mid=(lo+hi)>>>1;
+                if(scopes.get(mid).start<=offset)lo=mid;
+                else hi=mid;
+            }
+            Scope scope=scopes.get(lo);
+            while(scope.parent!=null&&offset>=scope.end)scope=scope.parent;
+            return scope;
         }
     }
     final List<Symbol> symbols=new ArrayList<>(); final Map<PsiFile,Source> sources=new LinkedHashMap<>();
@@ -69,7 +100,7 @@ final class GhiSymbols {
                 &&(sources.get(candidate.file).namespace+"."+candidate.name).equals(pending.path));
             if(namespace==selected){
                 // An unknown or ambiguous path has no safe IDE binding.
-                symbols.remove(pending.binding);source.declarations.remove(pending.binding.offset);
+                pending.binding.scope.lookup(pending.binding.name).remove(pending.binding);symbols.remove(pending.binding);source.declarations.remove(pending.binding.offset);
                 source.selectedPaths.remove(pending.lastOffset);
             }else if(namespace){
                 pending.binding.kind="import";source.selectedPaths.remove(pending.lastOffset);
@@ -84,15 +115,9 @@ final class GhiSymbols {
         }
     }
     private void add(PsiFile file) {
-        Source s=new Source(file);sources.put(file,s); GhiLexer lexer=new GhiLexer();String text=file.getText();lexer.start(text);
-        while(lexer.getTokenType()!=null){
-            var type=lexer.getTokenType();
-            if(type!=com.intellij.psi.TokenType.WHITE_SPACE&&type!=GhiLexer.COMMENT)
-                s.tokens.add(new Token(text.substring(lexer.getTokenStart(),lexer.getTokenEnd()),lexer.getTokenStart(),lexer.getTokenEnd(),type==GhiLexer.IDENTIFIER));
-            lexer.advance();
-        }
-        Scope root=new Scope(0,text.length(),null);s.scopes.add(root);Scope current=root;
-        for(Token t:s.tokens){if(t.text.equals("{")){current=new Scope(t.start,text.length(),current);s.scopes.add(current);}else if(t.text.equals("}")&&current.parent!=null){current.end=t.end;current=current.parent;}}
+        Source s=new Source(file);sources.put(file,s);
+        String text=file.getText();
+        Scope root=s.scopes.getFirst();
         var ts=s.tokens;
         for(int i=0;i<ts.size();i++){
             Token t=ts.get(i);String word=t.text;
@@ -101,7 +126,7 @@ final class GhiSymbols {
                 if(i+1<ts.size()&&ts.get(i+1).text.startsWith("\"")){
                     String namespace=ts.get(i+1).text.replace("\"","");String alias=namespace.substring(Math.max(namespace.lastIndexOf('.'),namespace.lastIndexOf('/'))+1);
                     if(alias.startsWith("go:"))alias=alias.substring(3);
-                    if(namespace.startsWith("go:")){Symbol symbol=new Symbol(alias,"import",ts.get(i+1).start,file,root);symbol.importNamespace=namespace;symbols.add(symbol);}
+                    if(namespace.startsWith("go:")){Symbol symbol=new Symbol(alias,"import",ts.get(i+1).start,file,root);symbol.importNamespace=namespace;root.add(symbol);symbols.add(symbol);}
                 }else if(i+1<ts.size()&&ts.get(i+1).identifier){
                     if(i+2<ts.size()&&ts.get(i+2).text.startsWith("\"")){
                         String namespace=ts.get(i+2).text.replace("\"","");
@@ -151,6 +176,7 @@ final class GhiSymbols {
                                 if(resultEnd>close+1)symbol.resultSignature=text.substring(ts.get(close+1).start,ts.get(resultEnd-1).end);
                                 if(open>=0)symbol.body=scopeAt(s,ts.get(open).start);
                                 parameters(s,symbol,paren+1,close,text);
+                                if(symbol.body!=null)namedResults(s,symbol,close+1,open);
                             }
                         }
                     } else {
@@ -164,10 +190,16 @@ final class GhiSymbols {
                     if(symbol.body!=null){symbol.body.owner=symbol;if(word.equals("interface"))embeddedTypes(s,symbol,open,text);}
                 }
             }
+
+            if(word.equals("catch")&&i+2<ts.size()&&ts.get(i+1).identifier&&ts.get(i+2).identifier&&!is(ts,i+1,"_")){
+                int open=findOnLine(ts,i+2,"{",text);
+                Scope body=open<0?null:scopeAt(s,ts.get(open).start);
+                if(body!=null)declare(s,ts.get(i+1),"local",body).type=typeAt(ts,i+2);
+            }
             if(word.equals("constructor")&&is(ts,i+1,"(")){
                 Scope scope=s.scope(t.start);int close=matching(ts,i+1,"(",")");
-                if(close>=0&&scope.owner!=null){Symbol symbol=new Symbol("constructor","constructor",t.start,file,scope);symbols.add(symbol);
-                    if(is(ts,close+1,"{")){symbol.body=scopeAt(s,ts.get(close+1).start);symbol.body.owner=symbol;}
+                if(close>=0&&scope.owner!=null){Symbol symbol=new Symbol("constructor","constructor",t.start,file,scope);scope.add(symbol);symbols.add(symbol);
+                    if(is(ts,close+1,"{")){symbol.body=scopeAt(s,ts.get(close+1).start);if(symbol.body!=null)symbol.body.owner=symbol;}
                     parameters(s,symbol,i+2,close,text);
                 }
             }
@@ -181,18 +213,32 @@ final class GhiSymbols {
                         if(arrow.arrow>arrow.close+1)function.resultSignature=text.substring(ts.get(arrow.close+1).start,ts.get(arrow.arrow-1).end);
                         body.owner=function;s.arrows.put(t.start,function);
                         parameters(s,function,i+1,arrow.close,text);
-                        namedArrowResults(s,function,arrow.close+1,arrow.arrow);
+                        namedResults(s,function,arrow.close+1,arrow.arrow);
                     }
                     i=arrow.body;
                 }
             }
         }
         for(int i=0;i<ts.size();i++){
-            Token t=ts.get(i);if(!t.identifier||s.declarations.containsKey(t.start))continue;
+            Token t=ts.get(i);
+            if(t.text.equals("for"))rangeBindings(s,i+1,text);
+            if(!t.identifier||s.declarations.containsKey(t.start))continue;
             Scope scope=s.scope(t.start);String prev=i>0?ts.get(i-1).text:"";
             if(scope.owner!=null&&scope.owner.kind.equals("class")&&contextualModifier(s,i))continue;
             boolean explicit=prev.equals("var")||prev.equals("const");
             boolean shortDecl=is(ts,i+1,":")&&is(ts,i+2,"=");
+            if(shortDecl&&is(ts,i+3,"range"))continue;
+            if(shortDecl&&is(ts,i-1,",")){
+                int first=i;
+                while(first>=2&&is(ts,first-1,",")&&ts.get(first-2).identifier)first-=2;
+                for(int at=first;at<=i;at+=2){
+                    Token name=ts.get(at);
+                    if(!name.text.equals("_")&&scope.lookup(name.text).isEmpty())
+                        declare(s,name,"local",scope);
+                }
+                continue;
+            }
+            if(t.text.equals("_"))continue;
             boolean field=scope.owner!=null&&(scope.owner.kind.equals("class")||scope.owner.kind.equals("interface"))
                 &&(Set.of("public","private","protected").contains(prev)||is(ts,i-1,"static")&&contextualModifier(s,i-1)||i==0||lineBreak(text,ts.get(i-1).end,t.start)||prev.equals("{"))
                 &&!is(ts,i+1,"(")&&!is(ts,i+1,"}");
@@ -212,6 +258,34 @@ final class GhiSymbols {
                 }
             }
         }
+    }
+    private void rangeBindings(Source source,int first,String text){
+        var ts=source.tokens;
+        int last=is(ts,first+1,",")?first+2:first;
+        if(!is(ts,last+1,":")||!is(ts,last+2,"=")||!is(ts,last+3,"range"))return;
+        int open=findOnLine(ts,last+4,"{",text);
+        if(open<0)return;
+        Scope body=scopeAt(source,ts.get(open).start);
+        if(body==null)return;
+        String element="";
+        if(open==last+5||open==last+7&&is(ts,last+5,".")){
+            Symbol value=resolveToken(source,open-1,new HashSet<>());
+            element=sliceElement(value);
+        }
+        for(int at=first;at<=last;at+=2){
+            Token name=ts.get(at);
+            if(!name.identifier||name.text.equals("_"))continue;
+            Symbol binding=declare(source,name,"local",body);
+            if(!element.isEmpty())binding.type=at==first?"int":element;
+        }
+    }
+    private String sliceElement(Symbol value){
+        if(value==null)return "";
+        if(value.type.startsWith("[]"))return value.type.substring(2);
+        Source source=sources.get(value.file);
+        if(source==null||value.offset<0)return "";
+        int start=source.tokenIndex(value.offset)+1;
+        return is(source.tokens,start,"[")&&is(source.tokens,start+1,"]")?typeAt(source.tokens,start+2):"";
     }
     private static boolean lineBreak(String text,int from,int to){return text.substring(from,to).contains("\n");}
     private static void embeddedTypes(Source source,Symbol owner,int open,String text){
@@ -243,8 +317,8 @@ final class GhiSymbols {
         }
         return null;
     }
-    private static Scope scopeAt(Source s,int start){for(Scope scope:s.scopes)if(scope.start==start)return scope;return null;}
-    private Symbol declare(Source s,Token t,String kind,Scope scope){Symbol symbol=new Symbol(t.text,kind,t.start,s.file,scope);symbols.add(symbol);s.declarations.put(t.start,symbol);return symbol;}
+    private static Scope scopeAt(Source s,int start){Scope scope=s.scope(start);return scope.start==start?scope:null;}
+    private Symbol declare(Source s,Token t,String kind,Scope scope){Symbol symbol=new Symbol(t.text,kind,t.start,s.file,scope);scope.add(symbol);symbols.add(symbol);s.declarations.put(t.start,symbol);return symbol;}
     private void parameters(Source s,Symbol function,int start,int end,String text){
         int segment=start,depth=0;
         for(int i=start;i<=end;i++){
@@ -257,7 +331,7 @@ final class GhiSymbols {
             }
         }
     }
-    private void namedArrowResults(Source s,Symbol function,int open,int arrow){
+    private void namedResults(Source s,Symbol function,int open,int arrow){
         if(!is(s.tokens,open,"("))return;
         int end=matching(s.tokens,open,"(",")");if(end<0||end>=arrow)return;
         for(int at=open+1;at<end;){
@@ -269,8 +343,10 @@ final class GhiSymbols {
                 }
                 next++;
             }
-            if(at+1<next&&s.tokens.get(at).identifier&&!is(s.tokens,at+1,".")&&!is(s.tokens,at+1,"["))
-                declare(s,s.tokens.get(at),"result",function.body);
+            if(at+1<next&&s.tokens.get(at).identifier&&!is(s.tokens,at,"_")&&!is(s.tokens,at+1,".")&&!is(s.tokens,at+1,"[")){
+                Symbol result=declare(s,s.tokens.get(at),"result",function.body);
+                result.type=typeAt(s.tokens,at+1);
+            }
             at=next+1;
         }
     }
@@ -307,7 +383,7 @@ final class GhiSymbols {
             &&(sameNamespace(context,symbol.file)||symbol.visibility.equals("public"));
     }
     private boolean sameNamespace(PsiFile first,PsiFile second){return sources.get(first).namespace.equals(sources.get(second).namespace);}
-    Symbol symbolAt(PsiFile file,int offset){Source s=sources.get(file);if(s==null)return null;for(int i=0;i<s.tokens.size();i++){Token token=s.tokens.get(i);if(token.start<=offset&&offset<token.end)return resolveToken(s,i,new HashSet<>());}return null;}
+    Symbol symbolAt(PsiFile file,int offset){Source s=sources.get(file);if(s==null)return null;int i=s.tokenIndex(offset);return i<s.tokens.size()&&s.tokens.get(i).start<=offset?resolveToken(s,i,new HashSet<>()):null;}
     PsiElement resolve(PsiFile file,int offset){Symbol symbol=symbolAt(file,offset);return symbol==null?null:symbol.psi();}
     private Symbol resolveToken(Source s,int index,Set<Integer> visited){
         return resolveToken(s,index,visited,new HashSet<>());
@@ -331,8 +407,7 @@ final class GhiSymbols {
         Scope scope=s.scope(token.start);
         for(Scope at=scope;at!=null;at=at.parent){
             Symbol result=null;
-            for(Symbol symbol:symbols)if(symbol.file==s.file&&symbol.scope==at&&symbol.name.equals(token.text)
-                &&(!classMember(symbol)||!symbol.staticMember)
+            for(Symbol symbol:at.lookup(token.text))if((!classMember(symbol)||!symbol.staticMember)
                 &&(!staticContext(scope)||!classMember(symbol)||symbol.staticMember)
                 &&(!symbol.kind.equals("local")&&!symbol.kind.equals("const")||symbol.offset<=token.start))
                 if(result==null||symbol.offset>result.offset)result=symbol;
@@ -348,6 +423,11 @@ final class GhiSymbols {
         if(index<0)return null;
         if(is(s.tokens,index,"]")){
             int callee=calleeIndex(s.tokens,index);Symbol named=resolveToken(s,callee,visited,resolving);
+            String element=sliceElement(named);
+            if(!element.isEmpty()&&callee+3<=index){
+                for(int at=callee+2;at<index;at++)if(is(s.tokens,at,":"))return null;
+                return instantiate(type(element,s.file),element);
+            }
             if(named==null||!named.kind.equals("class")&&!named.kind.equals("typeImport"))return null;
             return instantiate(asType(named,s.file,resolving),typeAt(s.tokens,callee));
         }
@@ -374,6 +454,17 @@ final class GhiSymbols {
     }
     private Symbol callResult(Source source,int callee,Symbol call,Set<Symbol> resolving){
         if(call.external!=null)return asType(call,source.file,resolving);
+        if(call.importNamespace.equals("ghi.test")&&call.name.equals("NewFactory")){
+            Symbol factory=new Symbol("Factory","type",-1,source.file,null);
+            factory.importNamespace="ghi.test";
+            var args=GhiGenericTypes.arguments(typeAt(source.tokens,callee));
+            if(!args.isEmpty())factory.type=args.getFirst();
+            else if(is(source.tokens,callee+1,"(")&&callee+2<source.tokens.size()){
+                Symbol builder=source.arrows.get(source.tokens.get(callee+2).start);
+                if(builder!=null)factory.type=builder.type;
+            }
+            return factory;
+        }
         Symbol value=methodValue(call);if(value!=null)call=value;
         if(!call.kind.equals("func")&&!call.callable)return asType(call,source.file,resolving);
         Map<String,String> bindings=new LinkedHashMap<>();
@@ -390,18 +481,6 @@ final class GhiSymbols {
     }
     static boolean testSource(Source source){
         return source.namespace.equals("tests")||source.namespace.startsWith("tests.");
-    }
-    private static List<Symbol> testMembers(Source source){
-        List<Symbol> members=new ArrayList<>();
-        for(String signature:List.of("T","B","Equal t want got","NotEqual t want got","True t value","False t value",
-            "Contains t collection value","Require t ok message","Request t handler method target body headers...",
-            "Status t response code","JSONEqual t expected actual","Fixture t name","FixtureJSON t name","NewFactory builder")){
-            String[] parts=signature.split(" ");
-            Symbol member=new Symbol(parts[0],parts.length==1?"type":"func",-1,source.file,source.scopes.getFirst());
-            member.parameters=List.of(parts).subList(1,parts.length);
-            members.add(member);
-        }
-        return members;
     }
     private Symbol imported(Source s,Symbol alias,String name){
         String namespace=alias.importNamespace;
@@ -460,7 +539,7 @@ final class GhiSymbols {
         if(hasSelectedImport(context,name)){Symbol binding=selectedBinding(context,name);return binding!=null&&binding.kind.equals("typeImport")?selectedTarget(binding):binding;}
         int dot=name.indexOf('.');
         if(dot>0)for(Symbol alias:symbols)if(alias.file==context&&alias.kind.equals("import")&&alias.name.equals(name.substring(0,dot)))return imported(sources.get(context),alias,name.substring(dot+1));
-        for(Symbol symbol:symbols)if(Set.of("class","interface","type","enum").contains(symbol.kind)&&namespaceAccessible(symbol,context)&&(symbol.name.equals(name)&&sameNamespace(context,symbol.file)||(sources.get(symbol.file).namespace+"."+symbol.name).equals(name)))return symbol;return null;}
+        for(Symbol symbol:symbols)if(Set.of("class","interface","type","enum").contains(symbol.kind)&&namespaceAccessible(symbol,context)&&(symbol.name.equals(name)&&sameNamespace(context,symbol.file)||(sources.get(symbol.file).namespace+"."+symbol.name).equals(name)))return symbol;return builtin(name,context);}
     private Symbol asType(Symbol symbol,PsiFile context){
         return asType(symbol,context,new HashSet<>());
     }
@@ -544,8 +623,9 @@ final class GhiSymbols {
     }
     private Symbol member(Symbol view,String name,Set<Symbol> visited){
         for(Symbol candidate:memberViews(view)){
+            for(Symbol field:runtimeMembers(candidate))if(field.name.equals(name))return field;
             if(candidate.external!=null){for(Symbol symbol:GhiGoSymbols.members(candidate))if(symbol.name.equals(name))return symbol;}
-            else for(Symbol symbol:symbols)if(symbol.scope==candidate.body&&symbol.name.equals(name))return symbol;
+            else if(candidate.body!=null&&!candidate.body.lookup(name).isEmpty())return candidate.body.lookup(name).getFirst();
         }
         return null;
     }
@@ -621,7 +701,7 @@ final class GhiSymbols {
         return result;
     }
     List<Symbol> complete(PsiFile file,int offset){
-        Source s=sources.get(file);int index=0;while(index<s.tokens.size()&&s.tokens.get(index).end<=offset)index++;
+        Source s=sources.get(file);int index=s.tokenIndex(offset);
         int dot=is(s.tokens,index-1,".")?index-1:is(s.tokens,index-2,".")?index-2:-1;
         // Import completion offers child namespaces and types at the selected path.
         int importStart=index-1;
@@ -644,6 +724,7 @@ final class GhiSymbols {
             Symbol cls=asType(receiver,file);if(cls!=null&&cls.external!=null)return GhiGoSymbols.members(cls);Symbol current=enclosingClass(s.scope(offset));
             boolean classAccess=classQualifier(s,dot-1);
             for(Symbol candidate:memberViews(cls)){
+                if(!classAccess)for(Symbol field:runtimeMembers(candidate))result.putIfAbsent(field.name,field);
                 Map<String,String> bindings=GhiGenericTypes.bind(declaration(candidate).typeParameters,GhiGenericTypes.arguments(candidate.type));
                 for(Symbol symbol:symbols)if(symbol.scope==candidate.body&&!symbol.kind.equals("constructor")
                     &&(!classMember(symbol)||symbol.staticMember==classAccess)
@@ -701,20 +782,11 @@ final class GhiSymbols {
         }
         return false;
     }
-    private static Symbol builtin(String name,PsiFile file){
-        List<String> parameters=switch(name){
-            case "Exception"->List.of("message string = \"\"","code int = 0");
-            case "GoError"->List.of("cause error","code int = 0");
-            case "StackFrame"->List.of("functionName string","file string","line int");
-            default->null;
-        };
-        if(parameters==null)return null;
-        Symbol symbol=new Symbol(name,"class",-1,file,null);symbol.parameters=parameters;return symbol;
-    }
     private List<Symbol> completionValues(LinkedHashMap<String,Symbol> values,boolean construction,PsiFile file){
         if(construction)values.values().removeIf(symbol->symbol.abstractType||!symbol.kind.equals("class")&&!symbol.kind.equals("import")&&!(symbol.kind.equals("typeImport")&&selectedTarget(symbol)!=null&&selectedTarget(symbol).kind.equals("class")&&!selectedTarget(symbol).abstractType));
         return new ArrayList<>(values.values());
-    }    record Call(Symbol symbol,int open,int parameter) {}
+    }
+    record Call(Symbol symbol,int open,int parameter) {}
     private Symbol methodValue(Symbol local){
         if(!local.kind.equals("local"))return null;
         Source source=sources.get(local.file);if(source==null)return null;

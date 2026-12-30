@@ -20,9 +20,10 @@ public final class GhiCompletion extends CompletionContributor {
             if(!preceding.endsWith(".")&&!preceding.matches("(?s).*\\bnew")&&!parameters.getPosition().getText().isEmpty() && "new".startsWith(parameters.getPosition().getText().replace("IntellijIdeaRulezzz", "")))result.addElement(LookupElementBuilder.create("new").bold());
             if(!preceding.endsWith(".")&&!preceding.substring(preceding.lastIndexOf('\n')+1).stripLeading().startsWith("import "))
                 result.addElement(LookupElementBuilder.create("match").bold());
-            var available=GhiSymbols.forFile(file).complete(file,parameters.getOffset());
+            var model=GhiSymbols.forFile(file);
+            var available=model.complete(file,parameters.getOffset());
             if(!preceding.endsWith(".")&&!preceding.substring(preceding.lastIndexOf('\n')+1).stripLeading().startsWith("import ")){
-                for(var choice:GhiTypeImports.candidates(file,null)){
+                for(var choice:GhiTypeImports.candidates(model,file,null)){
                     if(available.stream().anyMatch(symbol->symbol==choice.symbol()))continue;
                     if(preceding.matches("(?s).*\\bnew")&&(!choice.symbol().kind.equals("class")||choice.symbol().abstractType))continue;
                     result.addElement(LookupElementBuilder.create(choice,choice.symbol().name).withTailText(" ("+choice.path()+")",true).withIcon(GhiIcons.FILE)

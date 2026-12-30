@@ -21,6 +21,104 @@ public class GhiIdeTest extends BasePlatformTestCase {
         });
         return com.intellij.psi.PsiManager.getInstance(getProject()).findFile(source);
     }
+    public void testFactoryCompletionAndGenericFixture(){
+        var file=myFixture.configureByText("users.ghi","""
+            namespace tests
+            import ghi.test as check
+            class User { public name string }
+            func TestUsers(t *check.T) {
+                factory := check.NewFactory((n int) User => { return User() })
+                println(factory.Make().name)
+                users := factory.Many(3)
+                user := check.FixtureJSON[User](t, "user.json")
+                println(user.name)
+            }
+            """);
+        var model=GhiSymbols.forFile(file);
+        var text=file.getText();
+        var methods=model.complete(file,text.indexOf("Make")).stream().map(m->m.name).toList();
+        assertContainsElements(methods,"Make","Many");
+        assertEquals(java.util.List.of("n int"),model.callAt(file,text.indexOf("3")).symbol().parameters);
+        assertEquals(text.indexOf("name string"),model.resolve(file,text.indexOf("name)")).getTextOffset());
+        assertEquals(text.indexOf("name string"),model.resolve(file,text.lastIndexOf("name)")).getTextOffset());
+    }
+    public void testStackTraceAndUnfinishedBlock(){
+        var file=myFixture.configureByText("errors.ghi","""
+            namespace main
+            func main() {
+                try {} catch err Exception {
+                    println(err.stackTrace[0].line)
+                    for _, frame := range err.stackTrace { println(frame.file) }
+                    println(err.message)
+            """);
+        var model=GhiSymbols.forFile(file);
+        String text=file.getText();
+        for(String field:java.util.List.of("line","file)"))
+            assertContainsElements(model.complete(file,text.indexOf(field)).stream().map(s->s.name).toList(),"line","file","functionName");
+        assertNotNull(model.resolve(file,text.lastIndexOf("err")));
+        assertSame(model.sources.get(file).tokens,GhiSyntax.of(file).tokens());
+    }
+    public void testCatchScopeAndRuntimeFields(){
+        var file=myFixture.configureByText("main.ghi","""
+            namespace main
+            func main() {
+                try {} catch err GoError { println(err.cause) }
+                try {} catch err Exception { println(err.message) }
+                println(err)
+            }
+            """);
+        var model=GhiSymbols.forFile(file);
+        String text=file.getText();
+        assertEquals(text.indexOf("err Go"),model.resolve(file,text.indexOf("err.cause")).getTextOffset());
+        assertEquals(text.indexOf("err Exception"),model.resolve(file,text.indexOf("err.message")).getTextOffset());
+        assertNull(model.resolve(file,text.lastIndexOf("err")));
+        var fields=model.complete(file,text.indexOf("cause")).stream().map(symbol->symbol.name).toList();
+        assertContainsElements(fields,"cause","code","message","typeName","stackTrace");
+        assertFalse(model.complete(file,text.indexOf("message")).stream().anyMatch(s->s.name.equals("cause")));
+    }
+    public void testRangeAndNamedResultBindings(){
+        var file=myFixture.configureByText("main.ghi","""
+            namespace main
+            class Item { public title string }
+            func pick(items []Item) (result Item) {
+                for index, entry := range items {
+                    println(index, entry.title)
+                    result = entry
+                }
+                println(entry)
+                return
+            }
+            """);
+        String text=file.getText();
+        var model=GhiSymbols.forFile(file);
+        for(String name:java.util.List.of("index","entry","result"))
+            assertEquals(text.indexOf(name),model.resolve(file,text.indexOf(name,text.indexOf("println"))).getTextOffset());
+        assertNull(model.resolve(file,text.lastIndexOf("entry")));
+        assertEquals(text.indexOf("title"),model.resolve(file,text.lastIndexOf("title")).getTextOffset());
+        assertEquals("Item",model.symbolAt(file,text.lastIndexOf("result")).type);
+    }
+    public void testMultiBindingAndDiscard(){
+        var file=myFixture.configureByText("main.ghi","namespace main\nfunc main(){ a, b := pair(); _, c := pair(); println(a,b,c) }");
+        var model=GhiSymbols.forFile(file);
+        var text=file.getText();
+        for(String name:java.util.List.of("a","b","c"))
+            assertEquals(text.indexOf(name,text.indexOf("{")),model.resolve(file,text.lastIndexOf(name)).getTextOffset());
+        assertNull(model.resolve(file,text.indexOf("_")));
+    }
+    public void testStructuredSyntaxAndEditedBuffer(){
+        var file=myFixture.configureByText("main.ghi","namespace main\nfunc run(){ use(list[0]) }");
+        var model=GhiSymbols.forFile(file);
+        var leaf=file.findElementAt(file.getText().indexOf('0'));
+        assertSame(GhiParser.BRACKETS,leaf.getParent().getNode().getElementType());
+        assertSame(GhiParser.PARENS,leaf.getParent().getParent().getNode().getElementType());
+        assertSame(GhiParser.BLOCK,leaf.getParent().getParent().getParent().getNode().getElementType());
+        var doc=myFixture.getEditor().getDocument();
+        com.intellij.openapi.command.WriteCommandAction.runWriteCommandAction(getProject(),()->doc.replaceString(20,23,"changed"));
+        com.intellij.psi.PsiDocumentManager.getInstance(getProject()).commitAllDocuments();
+        var updated=GhiSymbols.forFile(file);
+        assertNotSame(model.sources.get(file).tokens,updated.sources.get(file).tokens);
+        assertEquals("changed",updated.symbolAt(file,20).name);
+    }
     public void testTypeFileRename() throws Exception {
         var file=physicalSource("http_server.ghi","namespace main\nclass HTTPServer {}\n");
         myFixture.configureFromExistingVirtualFile(file.getVirtualFile());

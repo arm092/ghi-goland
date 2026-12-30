@@ -29,7 +29,7 @@ abstract class GhiAction extends DumbAwareAction {
                 try{
                     var handler=new KillableColoredProcessHandler(command);
                     if(operation.equals("fix")||operation.equals("quality")){
-                        handler.addProcessListener(new ProcessAdapter(){
+                        handler.addProcessListener(new ProcessListener(){
                             @Override public void processTerminated(ProcessEvent event){
                                 var root=com.intellij.openapi.vfs.LocalFileSystem.getInstance().findFileByNioFile(directory);
                                 if(root!=null)root.refresh(true,true);

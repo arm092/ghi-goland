@@ -11,7 +11,10 @@ final class GhiTypeImports {
     record Choice(GhiSymbols.Symbol symbol,String path) { @Override public String toString(){return path;} }
     record Site(int start,int end,String text) {}
     static List<Choice> candidates(PsiFile file,String name){
-        var model=GhiSymbols.forFile(file);List<Choice> result=new ArrayList<>();
+        return candidates(GhiSymbols.forFile(file),file,name);
+    }
+    static List<Choice> candidates(GhiSymbols model,PsiFile file,String name){
+        List<Choice> result=new ArrayList<>();
         for(var symbol:model.symbols)if(Set.of("class","interface","type","enum").contains(symbol.kind)&&symbol.scope.parent==null
             &&model.namespaceAccessible(symbol,file)&&(name==null||symbol.name.equals(name))){
             String namespace=model.sources.get(symbol.file).namespace;

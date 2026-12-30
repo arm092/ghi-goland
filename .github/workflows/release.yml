@@ -1,0 +1,49 @@
+name: Publish Ghi to JetBrains Marketplace
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published stable GitHub release tag
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: marketplace-${{ inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      - name: Download and verify the published ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version="${TAG#v}"
+          zip="ghi-goland-$version.zip"
+          sums="SHA256SUMS-$version.txt"
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease |
+            jq -e '(.isDraft or .isPrerelease) | not'
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$zip" -p "$sums"
+          sha256sum "$zip" | diff - "$sums"
+      - name: Upload stable release
+        env:
+          PUBLISH_TOKEN: ${{ secrets.PUBLISH_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$PUBLISH_TOKEN"
+          curl --fail-with-body --silent --show-error \
+            -H "Authorization: Bearer $PUBLISH_TOKEN" \
+            -F pluginId=34508 -F "file=@ghi-goland-${TAG#v}.zip" \
+            https://plugins.jetbrains.com/api/updates/upload

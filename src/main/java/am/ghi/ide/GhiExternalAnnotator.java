@@ -14,24 +14,47 @@ import org.jetbrains.annotations.NotNull;
 /** Runs the read-only compiler check in the external annotator background phase. */
 public final class GhiExternalAnnotator extends ExternalAnnotator<GhiExternalAnnotator.Input,List<GhiExternalAnnotator.Problem>> {
     private static final Pattern SOURCE_CONTEXT=Pattern.compile("^\\s*(?:\\d+\\s*)?\\|.*$");
-    record Input(String executable,Path directory,Path file,String text,long stamp,boolean overlay,GhiTypeDocumentation.Snapshot snapshot) {
+    record Input(String executable,Path directory,Path file,String text,long stamp,boolean overlay,GhiTypeDocumentation.Snapshot snapshot,GhiSemanticRequest request) {
         Input(String executable,Path directory,Path file,String text,long stamp,boolean overlay){
-            this(executable,directory,file,text,stamp,overlay,null);
+            this(executable,directory,file,text,stamp,overlay,null,null);
         }
         Input(String executable,Path directory,Path file,String text,long stamp){this(executable,directory,file,text,stamp,false);}
     }
-    record Problem(int line,int column,String message,long stamp) {}
+    record Problem(int line,int column,String message,long stamp,GhiSemantic.Span span,HighlightSeverity severity,GhiSemanticRequest request) {
+        Problem(int line,int column,String message,long stamp){this(line,column,message,stamp,null,HighlightSeverity.ERROR,null);}
+    }
     @Override public Input collectInformation(@NotNull PsiFile file,@NotNull Editor editor,boolean hasErrors){
         if(file.getVirtualFile()==null||!file.getVirtualFile().isInLocalFileSystem())return null;
         var document=editor.getDocument();
         boolean overlay=FileDocumentManager.getInstance().isDocumentUnsaved(document);
         var settings=GhiSettings.get(file.getProject()).getState();
-        try{return new Input(GhiCommand.executable(settings.executable),GhiCommand.directory(file.getProject().getBasePath(),settings.directory),Path.of(file.getVirtualFile().getPath()).toAbsolutePath().normalize(),document.getText(),document.getModificationStamp(),overlay,GhiTypeDocumentation.Snapshot.capture(file));}
+        try{return new Input(GhiCommand.executable(settings.executable),GhiCommand.directory(file.getProject().getBasePath(),settings.directory),Path.of(file.getVirtualFile().getPath()).toAbsolutePath().normalize(),document.getText(),document.getModificationStamp(),overlay,GhiTypeDocumentation.Snapshot.capture(file),GhiSemanticRequest.capture(file,editor.getCaretModel().getOffset(),false));}
         catch(RuntimeException error){return null;}
     }
     @Override public List<Problem> doAnnotate(Input input){
         if(input==null)return List.of();
         try{
+            if(input.request!=null){
+                var data=input.request.run(null);
+                if(data!=null){
+                    List<Problem> result=new ArrayList<>();
+                    for(var entry:GhiSemantic.array(data.root,"diagnostics")){
+                        var obj=entry.getAsJsonObject();
+                        GhiSemantic.Span span;
+                        try{span=data.span(obj);}
+                        catch(IllegalArgumentException|ArithmeticException invalid){continue;}
+                        if(span==null||!span.file().equals(input.file))continue;
+                        var severity=switch(GhiSemantic.str(obj,"severity")){
+                            case "warning" -> HighlightSeverity.WARNING;
+                            case "info" -> HighlightSeverity.INFORMATION;
+                            default -> HighlightSeverity.ERROR;
+                        };
+                        result.add(new Problem(0,0,GhiSemantic.str(obj,"message"),input.stamp,span,severity,input.request));
+                    }
+                    return result;
+                }
+                if(!input.request.current()||input.request.supported()&&input.request.buffers.size()>1)return List.of();
+            }
             if(input.overlay)return checkOverlay(input);
             var handler=new CapturingProcessHandler(GhiCommand.create(input.executable,input.directory,"check",""));
             var output=handler.runProcess(15000,true);
@@ -89,6 +112,11 @@ public final class GhiExternalAnnotator extends ExternalAnnotator<GhiExternalAnn
     @Override public void apply(@NotNull PsiFile file,List<Problem> problems,@NotNull AnnotationHolder holder){
         var document=file.getViewProvider().getDocument();if(document==null||problems==null)return;
         for(Problem problem:problems){if(problem.stamp!=document.getModificationStamp()||problem.line<0||problem.line>=document.getLineCount())continue;
+            if(problem.span!=null){
+                if(!problem.request.current())continue;
+                holder.newAnnotation(problem.severity,problem.message).range(new TextRange(problem.span.start(),problem.span.end())).create();
+                continue;
+            }
             int start=editorOffset(document,problem.line,problem.column);
             int end=Math.min(start+1,document.getTextLength());if(start==end&&start>0)start--;
             holder.newAnnotation(HighlightSeverity.ERROR,editorMessage(problem.message)).range(new TextRange(start,end)).create();

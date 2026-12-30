@@ -10,7 +10,7 @@
         Requires Ghi 1.0.0 or newer. Supports both Class(args) and new Class(args) construction, including qualified and generic classes. Includes Ghi declaration navigation, completion, parameter information, symbol rename and compiler diagnostics for saved and unsaved existing project files. Ghi 0.2.12+ adds compiler-checked expression types in Quick Documentation, including the current unsaved file. Adds concrete generic parameter hints, including inherited generic members, embedded interface constraints, method values and parent calls, coordinated override/structural-interface rename, and native Go SDK or Mojave-pinned cache completion/navigation. Recognizes plain enums and string, int or bool backed enum cases for highlighting, navigation and completion. Ambiguous structural rename signatures raise conflicts. Selected Ghi type imports and file-local aliases support completion, navigation, hints and safe rename. Completion can insert imports; explicit intentions import unresolved types or shorten qualified type references with collision-safe aliases. Anonymous block arrow functions have scoped parameters, capture navigation and call hints. Reformat Code uses the compiler's canonical ghi fmt for the current editor buffer. Debug Project builds with source metadata and debugs .ghi files with GoLand's bundled Delve, including line breakpoints, stepping, call stacks, variables and caught exceptions.
         <p>With Ghi 1.0.0, supports abstract classes and method signatures, static methods and fields, class-qualified completion, inherited static member navigation and generic parameter hints. The words abstract and static remain available as ordinary identifiers.</p>
     ]]></description>
-    <change-notes><![CDATA[Version 1.2.0 uses compiler expression types for completion and navigation after a successful background check. Local inference now tracks nullable branches, generic calls, multiple results, collection elements, callbacks and Go error returns. The parser also recognizes named arguments, promoted fields and optional access in newer Ghi sources.]]></change-notes>
+    <change-notes><![CDATA[Version 1.3.0 integrates the Ghi 1.5 semantic API for multi-file editor buffers, navigation, implementations, completion, signature help, diagnostics and compiler-checked rename. Older Ghi compilers retain local analysis and single-buffer checks.]]></change-notes>
     <depends>com.intellij.modules.platform</depends>
     <depends>org.jetbrains.plugins.go</depends>
     <extensions defaultExtensionNs="com.intellij">
@@ -24,6 +24,7 @@
         <xdebugger.breakpointType implementation="am.ghi.ide.GhiBreakpointType"/>
         <lang.parameterInfo language="Ghi" implementationClass="am.ghi.ide.GhiParameterInfo"/>
         <lang.findUsagesProvider language="Ghi" implementationClass="am.ghi.ide.GhiFindUsages"/>
+        <definitionsScopedSearch implementation="am.ghi.ide.GhiImplementations"/>
         <renamePsiElementProcessor implementation="am.ghi.ide.GhiRenameProcessor"/>
         <externalAnnotator language="Ghi" implementationClass="am.ghi.ide.GhiExternalAnnotator"/>
         <formattingService implementation="am.ghi.ide.GhiFormattingService"/>

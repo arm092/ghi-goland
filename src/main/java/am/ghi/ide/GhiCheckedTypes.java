@@ -14,6 +14,10 @@ final class GhiCheckedTypes {
     private record Range(int start,int end) {}
     private record Cache(GhiTypeDocumentation.Snapshot snapshot,long psi,long vfs,GhiCheckedTypes index) {}
     private final Map<Range,String> types;
+    GhiCheckedTypes(){types=new HashMap<>();}
+    void add(int start,int end,String type){
+        if(!type.isBlank())types.put(new Range(start,end),type);
+    }
     private GhiCheckedTypes(Map<Range,String> types){this.types=Map.copyOf(types);}
 
     static GhiCheckedTypes parse(String json,Path path,String sha,String text){
@@ -76,16 +80,24 @@ final class GhiCheckedTypes {
     static View current(PsiFile file){
         PsiFile original=file.getOriginalFile();
         Cache cache=original.getUserData(KEY);
-        if(cache==null||cache.psi!=psi(original)||cache.vfs!=vfs()||!cache.snapshot.isCurrent())return null;
-        String text=cache.snapshot.text;
+        var semantic=GhiSemanticRequest.cached(original);
+        String text;
+        GhiCheckedTypes index;
+        if(semantic!=null){
+            var source=semantic.sources.get(GhiSemanticRequest.path(original));
+            text=source.text;index=source.checked;
+        }else{
+            if(cache==null||cache.psi!=psi(original)||cache.vfs!=vfs()||!cache.snapshot.isCurrent())return null;
+            text=cache.snapshot.text;index=cache.index;
+        }
         if(original!=file){
             // Completion injects a dummy identifier. Only unchanged ranges before it are usable.
             String copy=file.getText();
             int i=0;
             while(i<text.length()&&i<copy.length()&&text.charAt(i)==copy.charAt(i))i++;
             if(!copy.startsWith("IntellijIdeaRulezzz",i)&&!copy.equals(text))return null;
-            return new View(cache.index,i);
+            return new View(index,i);
         }
-        return new View(cache.index,text.length());
+        return new View(index,text.length());
     }
 }

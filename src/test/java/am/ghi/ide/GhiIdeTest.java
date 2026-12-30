@@ -479,6 +479,124 @@ public class GhiIdeTest extends BasePlatformTestCase {
         assertEquals(myFixture.getEditor().getDocument().getLineStartOffset(1)+question,
             GhiExternalAnnotator.editorOffset(myFixture.getEditor().getDocument(),1,unicodeProblems.getFirst().column()));
     }
+    private com.intellij.psi.PsiFile semanticProject(String text) throws Exception {
+        var file=physicalSource("main.ghi",text);
+        myFixture.configureFromExistingVirtualFile(file.getVirtualFile());
+        var settings=GhiSettings.get(getProject()).getState();
+        settings.executable=System.getenv("GHI_TEST_SEMANTIC");
+        settings.directory=diskRoot.toString();
+        return file;
+    }
+    private com.intellij.psi.PsiFile semanticFile(String name,String text) throws Exception {
+        Path path=Files.writeString(diskRoot.resolve(name),text);
+        var vf=com.intellij.openapi.vfs.LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path);
+        return com.intellij.psi.PsiManager.getInstance(getProject()).findFile(vf);
+    }
+    private static void edit(com.intellij.psi.PsiFile file,String text){
+        var document=file.getViewProvider().getDocument();
+        com.intellij.openapi.command.WriteCommandAction.runWriteCommandAction(file.getProject(),()->document.setText(text));
+        com.intellij.psi.PsiDocumentManager.getInstance(file.getProject()).commitAllDocuments();
+    }
+    public void testSemanticProjectOverlaysAndPartialCompletion() throws Exception {
+        if(System.getenv("GHI_TEST_SEMANTIC")==null)return;
+        var file=semanticProject("namespace main\nfunc main(){}");
+        var user=semanticFile("user.ghi","namespace main\r\nclass User { public old string }");
+        String text="namespace main\nfunc first[T any](items []T) T {return items[0]}\n"
+            +"func main(){println(\"Հայ😀\"); users := []User{new User()}; u := first(users); println(u.name)}";
+        edit(user,user.getText().replace("old","name"));
+        edit(file,text);
+        int offset=text.lastIndexOf("name");
+        myFixture.getEditor().getCaretModel().moveToOffset(offset);
+        var annotator=new GhiExternalAnnotator();
+        var input=annotator.collectInformation(file,myFixture.getEditor(),false);
+        assertEquals(2,input.request().buffers.size());
+        var problems=annotator.doAnnotate(input);
+        assertTrue(problems.toString(),problems.isEmpty());
+        var data=GhiSemanticRequest.cached(file);
+        assertNotNull(data);
+        assertTrue(data.root.toString(),GhiSemantic.flag(data.root,"complete"));
+        var model=GhiSymbols.forFile(file);
+        assertEquals(user,model.resolve(file,offset).getContainingFile());
+        assertEquals(user.getText().indexOf("name string"),model.resolve(file,offset).getTextOffset());
+        assertEquals("string",GhiCheckedTypes.current(file).index().hover(offset));
+        var call=data.call(file,text.indexOf("first(users)")+7);
+        assertNotNull(call);
+        assertEquals("items []User",call.symbol().parameters.getFirst());
+        assertTrue(Files.readString(diskRoot.resolve("user.ghi")).contains("old"));
+        edit(file,text.substring(0,offset));
+        assertNull(GhiSemanticRequest.cached(file));
+        var local=GhiSymbols.forFile(file);
+        assertTrue(local.complete(file,offset).stream().anyMatch(s->s.name.equals("name")));
+        edit(file,text.substring(0,offset).replace("println(u.","u."));
+        var incomplete=GhiSemanticRequest.capture(file,file.getTextLength(),false).run(null);
+        assertNotNull(incomplete);
+        assertFalse(GhiSemantic.flag(incomplete.root,"complete"));
+        assertTrue(incomplete.choices(true).stream().anyMatch(x->GhiSemantic.str(x,"name").equals("name")));
+        edit(file,text.replace("u.name","u.bad"));
+        var invalid=annotator.doAnnotate(annotator.collectInformation(file,myFixture.getEditor(),false));
+        assertFalse(invalid.isEmpty());
+        assertEquals(offset,invalid.getFirst().span().start());
+        assertEquals(offset+3,invalid.getFirst().span().end());
+    }
+    public void testSemanticRenameAndShadowing() throws Exception {
+        if(System.getenv("GHI_TEST_SEMANTIC")==null)return;
+        String text="namespace main\nfunc main(){ x := 1; y := 3; if true { x := 2; println(x) }; println(x,y) }";
+        var file=semanticProject(text);
+        int offset=text.indexOf("x :=");
+        var id=GhiSymbols.forFile(file).resolve(file,offset);
+        assertNotNull(id);
+        try{
+            GhiSemanticRename.prepare(id,"y");
+            fail("Expected a compiler conflict");
+        }catch(com.intellij.util.IncorrectOperationException conflict){assertTrue(conflict.getMessage().contains("refused"));}
+        var plan=GhiSemanticRename.prepare(id,"total");
+        assertNotNull(plan);
+        assertEquals(1,plan.references.get(id).size());
+        myFixture.getEditor().getCaretModel().moveToOffset(offset);
+        myFixture.renameElementAtCaret("total");
+        assertEquals(text.replace("x := 1","total := 1").replace("x,y","total,y"),file.getText());
+    }
+    public void testSemanticMethodFamilyRename() throws Exception {
+        if(System.getenv("GHI_TEST_SEMANTIC")==null)return;
+        String text="namespace main\nfunc main(){println(new User().label())}";
+        var file=semanticProject(text);
+        var user=semanticFile("user.ghi","namespace main\nclass User implements Named { public func label() string {return \"x\"} }");
+        var named=semanticFile("named.ghi","namespace main\ninterface Named {func label() string}");
+        int offset=text.indexOf("label");
+        assertNotNull(GhiSemanticRequest.capture(file,offset,false).run(null));
+        myFixture.getEditor().getCaretModel().moveToOffset(offset);
+        myFixture.renameElementAtCaret("title");
+        assertTrue(file.getText(),file.getText().contains(".title()"));
+        assertTrue(user.getText(),user.getText().contains("func title()"));
+        assertTrue(named.getText(),named.getText().contains("func title()"));
+    }
+    public void testSemanticRelationsAndClassMove() throws Exception {
+        if(System.getenv("GHI_TEST_SEMANTIC")==null)return;
+        String text="namespace main\nfunc main(){println(new User().label())}";
+        var file=semanticProject(text);
+        var user=semanticFile("user.ghi","namespace main\r\nclass User implements Named { public func label() string {return \"x\"} }");
+        var named=semanticFile("named.ghi","namespace main\ninterface Named {func label() string}");
+        var data=GhiSemanticRequest.capture(file,text.indexOf("label"),false).run(null);
+        assertNotNull(data);
+        var method=GhiSymbols.forFile(named).resolve(named,named.getText().indexOf("label"));
+        assertNotNull(method);
+        assertNotNull("cache after resolve",GhiSemanticRequest.cached(named));
+        assertEquals(2,GhiSemantic.array(data.root,"relations").size());
+        assertNotNull(data.at(named,method.getTextOffset()));
+        var implementations=com.intellij.psi.search.searches.DefinitionsScopedSearch.search(method).findAll();
+        assertTrue(implementations.toString(),implementations.stream().anyMatch(x->x.getContainingFile()==user));
+        var plan=GhiSemanticRename.prepare(method,"title");
+        assertEquals(2,plan.references.size());
+        assertEquals(1,plan.references.values().stream().mapToInt(java.util.List::size).sum());
+        var cls=GhiSymbols.forFile(file).resolve(file,text.indexOf("User"));
+        var classPlan=GhiSemanticRename.prepare(cls,"Customer");
+        assertEquals("customer.ghi",classPlan.targets.get(user));
+        myFixture.getEditor().getCaretModel().moveToOffset(text.indexOf("User"));
+        myFixture.renameElementAtCaret("Customer");
+        assertEquals("customer.ghi",user.getName());
+        assertTrue(user.getText().contains("class Customer"));
+        assertTrue(file.getText().contains("new Customer()"));
+    }
     public void testCompilerExpressionTypeCacheAndInvalidation() throws Exception {
         String compiler=System.getenv("GHI_TEST_COMPILER");
         if(compiler==null||compiler.isBlank())return;

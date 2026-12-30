@@ -37,23 +37,33 @@ public final class GhiTypeDocumentation implements DocumentationTargetProvider {
         var element=file.findElementAt(offset);
         if(element==null||element.getNode().getElementType()==com.intellij.psi.TokenType.WHITE_SPACE
             ||element.getNode().getElementType()==GhiLexer.COMMENT)return List.of();
+        var request=GhiSemanticRequest.capture(file,offset,false);
         Snapshot snapshot=Snapshot.capture(file);
-        return snapshot==null?List.of():List.of(new TypeTarget(snapshot,offset));
+        return snapshot==null&&(request==null||!request.supported())?List.of():List.of(new TypeTarget(snapshot,offset,request));
     }
 
     static final class TypeTarget implements DocumentationTarget {
         private final Snapshot snapshot;
         private final int offset;
-        TypeTarget(Snapshot snapshot,int offset){this.snapshot=snapshot;this.offset=offset;}
+        private final GhiSemanticRequest request;
+        TypeTarget(Snapshot snapshot,int offset){this(snapshot,offset,null);}
+        TypeTarget(Snapshot snapshot,int offset,GhiSemanticRequest request){
+            this.snapshot=snapshot;this.offset=offset;this.request=request;
+        }
         @Override public @NotNull Pointer<? extends DocumentationTarget> createPointer(){
-            return ()->snapshot.isCurrent()?new TypeTarget(snapshot,offset):null;
+            return ()->(request!=null?request.current():snapshot.isCurrent())?this:null;
         }
         @Override public @NotNull TargetPresentation computePresentation(){
             return TargetPresentation.builder("Ghi expression type").presentation();
         }
         @Override public DocumentationResult computeDocumentation(){
             return DocumentationResult.asyncDocumentation(()->{
-                String type=analyze(snapshot,offset);
+                if(request!=null&&!request.current())return null;
+                var semantic=request==null?null:request.project.getUserData(GhiSemanticRequest.CACHE);
+                if(request!=null&&(semantic==null||!semantic.request.current()||!semantic.sources.containsKey(request.path)))
+                    semantic=request.run(null);
+                String type=semantic!=null?semantic.sources.get(request.path).checked.hover(offset):
+                    snapshot==null?null:analyze(snapshot,offset);
                 if(type==null)return null;
                 String safe=com.intellij.openapi.util.text.StringUtil.escapeXmlEntities(type);
                 return DocumentationResult.documentation("<div class='definition'><code>"+safe+"</code></div>");
@@ -117,7 +127,7 @@ public final class GhiTypeDocumentation implements DocumentationTargetProvider {
         }
         return false;
     }
-    private static String sha(String text){
+    static String sha(String text){
         try{return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));}
         catch(NoSuchAlgorithmException error){throw new AssertionError(error);}
     }
@@ -138,8 +148,8 @@ public final class GhiTypeDocumentation implements DocumentationTargetProvider {
         GhiCheckedTypes.publish(snapshot,snapshot.psiStamp,snapshot.vfsStamp,types);
         return types;
     }
-    private record FileStamp(long size,long modifiedNanos) {}
-    private static Map<String,FileStamp> projectState(Path directory){
+    record FileStamp(long size,long modifiedNanos) {}
+    static Map<String,FileStamp> projectState(Path directory){
         Map<String,FileStamp> result=new TreeMap<>();
         try{
             Files.walkFileTree(directory,new SimpleFileVisitor<>(){

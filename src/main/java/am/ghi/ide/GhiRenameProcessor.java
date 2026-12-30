@@ -16,6 +16,9 @@ public final class GhiRenameProcessor extends RenamePsiElementProcessor {
     }
     @Override public void prepareRenaming(@NotNull PsiElement element,@NotNull String newName,@NotNull Map<PsiElement,String> renames){
         var model=GhiSymbols.forFile(element.getContainingFile());var target=model.symbolAt(element.getContainingFile(),element.getTextOffset());
+        if(GhiDependencies.installed(element.getContainingFile()))return;
+        var plan=GhiSemanticRename.prepare(element,newName);
+        if(plan!=null){renames.putAll(plan.targets);return;}
         if(target==null||GhiDependencies.installed(target.file))return;
         if(java.util.Set.of("class","interface","enum","type").contains(target.kind)
             &&target.scope.parent==null&&target.file.getName().equals(typeFile(target.name))
@@ -25,6 +28,8 @@ public final class GhiRenameProcessor extends RenamePsiElementProcessor {
     }
     @Override public void findExistingNameConflicts(@NotNull PsiElement element,@NotNull String newName,@NotNull com.intellij.util.containers.MultiMap<PsiElement,String> conflicts){
         var model=GhiSymbols.forFile(element.getContainingFile());var target=model.symbolAt(element.getContainingFile(),element.getTextOffset());
+        var plan=GhiSemanticRename.existing(element);
+        if(plan!=null&&plan.name.equals(newName))return;
         if(target==null)return;
         if(GhiDependencies.installed(target.file)||model.methodFamily(target).stream().anyMatch(member->GhiDependencies.installed(member.file))){
             conflicts.putValue(element,"Installed Ghi dependency declarations and member families are read-only.");return;
@@ -39,6 +44,14 @@ public final class GhiRenameProcessor extends RenamePsiElementProcessor {
                 ||(renamed.scope.owner!=null&&candidate.scope.owner!=null&&model.related(renamed.scope.owner,candidate.scope.owner)))
                 conflicts.putValue(candidate.psi(),"Renaming to '"+newName+"' may capture an existing Ghi symbol.");
         }
+    }
+    @Override public @NotNull java.util.Collection<com.intellij.psi.PsiReference> findReferences(
+        @NotNull PsiElement element,@NotNull com.intellij.psi.search.SearchScope scope,boolean comments){
+        var plan=GhiSemanticRename.existing(element);
+        if(plan==null)return super.findReferences(element,scope,comments);
+        var refs=plan.references.get(element);
+        for(var ref:refs)if(!scope.contains(ref.getElement().getContainingFile().getVirtualFile()))throw GhiSemanticRename.invalid();
+        return refs;
     }
     @Override public boolean isToSearchInComments(@NotNull PsiElement element){return false;}
     @Override public boolean isToSearchForTextOccurrences(@NotNull PsiElement element){return false;}

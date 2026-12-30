@@ -31,10 +31,38 @@ public final class GhiCompletion extends CompletionContributor {
                             new GhiTypeImports.Site(insertion.getStartOffset(),insertion.getTailOffset(),choice.symbol().name),choice)));
                 }
             }
+            var shown=new java.util.HashSet<String>();
+            boolean member=preceding.endsWith(".");
+            boolean importing=preceding.substring(preceding.lastIndexOf('\n')+1).stripLeading().startsWith("import ");
+            if(!importing&&!preceding.matches("(?s).*\\bnew")){
+                var original=parameters.getOriginalFile();
+                int cursor=parameters.getOffset();
+                var data=GhiSemanticRequest.cached(original);
+                if(data==null||data.request.cursor!=cursor||!data.request.path.equals(GhiSemanticRequest.path(original))){
+                    data=null;
+                    if(!com.intellij.openapi.application.ApplicationManager.getApplication().isDispatchThread()){
+                        var request=GhiSemanticRequest.capture(original,cursor,false);
+                        if(request!=null&&!request.legacy())data=request.run(null,2);
+                    }
+                }
+                if(data!=null){
+                    for(var choice:data.choices(member)){
+                        String name=GhiSemantic.str(choice,"name");
+                        if(!shown.add(name))continue;
+                        String display=data.display(choice);
+                        var item=LookupElementBuilder.create(name).withIcon(GhiIcons.FILE)
+                            .withTypeText((GhiSemantic.flag(choice,"readonly")?"readonly ":GhiSemantic.flag(choice,"final")?"final ":"")
+                                +GhiSemantic.str(choice,"kind")+" "+display,true);
+                        result.addElement(item);
+                    }
+                    if(member&&!shown.isEmpty()&&GhiSemantic.flag(data.root,"complete"))return;
+                }
+            }
             var inference=new GhiInference(model);
             var source=model.sources.get(file);
             int token=source.tokenIndex(parameters.getOffset());
             for(var symbol:available){
+                if(shown.contains(symbol.name))continue;
                 String type=symbol.type;
                 if((symbol.binding!=null||symbol.initializer>=0||type.startsWith("?"))&&result.getPrefixMatcher().prefixMatches(symbol.name)){
                     var inferred=inference.at(symbol,source,token);

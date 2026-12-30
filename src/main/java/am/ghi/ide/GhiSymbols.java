@@ -132,6 +132,26 @@ final class GhiSymbols {
             PsiFile other=PsiManager.getInstance(file.getProject()).findFile(vf);
             if(other!=null)result.add(other);
         }
+        // A newly created buffer may not have reached FileTypeIndex yet.
+        var manager=com.intellij.openapi.fileEditor.FileDocumentManager.getInstance();
+        var config=GhiSettings.get(file.getProject()).getState();
+        if(file.getProject().getBasePath()!=null&&GhiSemanticRequest.path(file)!=null){
+            try{
+                var projectRoot=GhiCommand.directory(file.getProject().getBasePath(),config.directory);
+                var originalPath=GhiSemanticRequest.path(file);
+                if(originalPath!=null&&originalPath.startsWith(projectRoot)){
+                    for(var doc:manager.getUnsavedDocuments()){
+                        var vf=manager.getFile(doc);
+                        if(vf==null||!vf.isInLocalFileSystem()||!vf.getName().endsWith(".ghi")||GhiDependencies.generated(vf)||root!=null&&!GhiDependencies.inApplication(vf,root))continue;
+                        var path=java.nio.file.Path.of(vf.getPath()).normalize();
+                        if(path.equals(originalPath)||!path.startsWith(projectRoot)||path.startsWith(projectRoot.resolve("tests/fixtures"))
+                            ||path.startsWith(projectRoot.resolve("tests"))&&!testSource(result.sources.get(file)))continue;
+                        var other=PsiManager.getInstance(file.getProject()).findFile(vf);
+                        if(other!=null&&!result.sources.containsKey(other)&&!GhiDependencies.installed(other))result.add(other);
+                    }
+                }
+            }catch(IllegalArgumentException ignored){}
+        }
         GhiDependencies.add(file,result);
         result.resolveImports();
         return result;
@@ -499,7 +519,21 @@ final class GhiSymbols {
     }
     private boolean sameNamespace(PsiFile first,PsiFile second){return sources.get(first).namespace.equals(sources.get(second).namespace);}
     Symbol symbolAt(PsiFile file,int offset){Source s=sources.get(file);if(s==null)return null;int i=s.tokenIndex(offset);return i<s.tokens.size()&&s.tokens.get(i).start<=offset?resolveToken(s,i,new HashSet<>()):null;}
-    PsiElement resolve(PsiFile file,int offset){Symbol symbol=symbolAt(file,offset);return symbol==null?null:symbol.psi();}
+    PsiElement resolve(PsiFile file,int offset){
+        var data=GhiSemanticRequest.cached(file);
+        if(data!=null&&file==file.getOriginalFile()){
+            var source=sources.get(file);
+            int token=source.tokenIndex(offset);
+            if(token<source.tokens.size()){
+                var name=data.at(file,source.tokens.get(token).start);
+                if(GhiSemantic.unresolved(name))return null;
+                var target=data.target(name);
+                if(target!=null)return data.identifier(target);
+            }
+        }
+        Symbol symbol=symbolAt(file,offset);
+        return symbol==null?null:symbol.psi();
+    }
     private Symbol resolveToken(Source s,int index,Set<Integer> visited){
         return resolveToken(s,index,visited,new GhiInference(this));
     }
@@ -518,7 +552,7 @@ final class GhiSymbols {
                 }
             }
             if(is(s.tokens,before,"(")&&before>0){
-                Call call=callAt(s.file,token.start);
+                Call call=localCallAt(s.file,token.start);
                 if(call!=null)return call.symbol.formals.get(token.text);
             }
         }
@@ -978,7 +1012,16 @@ final class GhiSymbols {
         }
         return null;
     }
-    Call callAt(PsiFile file,int offset){Source s=sources.get(file);Deque<Integer> stack=new ArrayDeque<>();for(int i=0;i<s.tokens.size()&&s.tokens.get(i).start<offset;i++){if(is(s.tokens,i,"("))stack.push(i);else if(is(s.tokens,i,")")&&!stack.isEmpty())stack.pop();}
+    Call callAt(PsiFile file,int offset){
+        var data=GhiSemanticRequest.cached(file);
+        if(data!=null&&file==file.getOriginalFile()){
+            var call=data.call(file,offset);
+            if(call!=null)return call;
+        }
+        return localCallAt(file,offset);
+    }
+    private Call localCallAt(PsiFile file,int offset){
+        Source s=sources.get(file);Deque<Integer> stack=new ArrayDeque<>();for(int i=0;i<s.tokens.size()&&s.tokens.get(i).start<offset;i++){if(is(s.tokens,i,"("))stack.push(i);else if(is(s.tokens,i,")")&&!stack.isEmpty())stack.pop();}
         if(stack.isEmpty())return null;int open=stack.peek();int callee=calleeIndex(s.tokens,open-1);
         Symbol callable=resolveToken(s,callee,new HashSet<>());
         if(callable==null && callee>=0 && !s.expr.selector(callee-1))callable=builtin(s.tokens.get(callee).text,file);

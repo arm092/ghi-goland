@@ -14,7 +14,10 @@ import org.jetbrains.annotations.NotNull;
 /** Runs the read-only compiler check in the external annotator background phase. */
 public final class GhiExternalAnnotator extends ExternalAnnotator<GhiExternalAnnotator.Input,List<GhiExternalAnnotator.Problem>> {
     private static final Pattern SOURCE_CONTEXT=Pattern.compile("^\\s*(?:\\d+\\s*)?\\|.*$");
-    record Input(String executable,Path directory,Path file,String text,long stamp,boolean overlay) {
+    record Input(String executable,Path directory,Path file,String text,long stamp,boolean overlay,GhiTypeDocumentation.Snapshot snapshot) {
+        Input(String executable,Path directory,Path file,String text,long stamp,boolean overlay){
+            this(executable,directory,file,text,stamp,overlay,null);
+        }
         Input(String executable,Path directory,Path file,String text,long stamp){this(executable,directory,file,text,stamp,false);}
     }
     record Problem(int line,int column,String message,long stamp) {}
@@ -23,7 +26,7 @@ public final class GhiExternalAnnotator extends ExternalAnnotator<GhiExternalAnn
         var document=editor.getDocument();
         boolean overlay=FileDocumentManager.getInstance().isDocumentUnsaved(document);
         var settings=GhiSettings.get(file.getProject()).getState();
-        try{return new Input(GhiCommand.executable(settings.executable),GhiCommand.directory(file.getProject().getBasePath(),settings.directory),Path.of(file.getVirtualFile().getPath()).toAbsolutePath().normalize(),document.getText(),document.getModificationStamp(),overlay);}
+        try{return new Input(GhiCommand.executable(settings.executable),GhiCommand.directory(file.getProject().getBasePath(),settings.directory),Path.of(file.getVirtualFile().getPath()).toAbsolutePath().normalize(),document.getText(),document.getModificationStamp(),overlay,GhiTypeDocumentation.Snapshot.capture(file));}
         catch(RuntimeException error){return null;}
     }
     @Override public List<Problem> doAnnotate(Input input){
@@ -33,8 +36,13 @@ public final class GhiExternalAnnotator extends ExternalAnnotator<GhiExternalAnn
             var handler=new CapturingProcessHandler(GhiCommand.create(input.executable,input.directory,"check",""));
             var output=handler.runProcess(15000,true);
             if(output.isTimeout()||output.isCancelled())return List.of();
+            if(output.getExitCode()==0)refreshTypes(input);
             return parse(output.getStdout()+"\n"+output.getStderr(),input);
         }catch(com.intellij.execution.ExecutionException error){return List.of();}
+    }
+    private static void refreshTypes(Input input){
+        if(input.snapshot!=null&&input.stamp==input.snapshot.documentStamp)
+            GhiTypeDocumentation.analyzeTypes(input.snapshot,true);
     }
     private static List<Problem> checkOverlay(Input input){
         Process process=null;
@@ -48,7 +56,9 @@ public final class GhiExternalAnnotator extends ExternalAnnotator<GhiExternalAnn
             });
             try(var stdin=process.getOutputStream()){stdin.write(input.text.getBytes(StandardCharsets.UTF_8));}
             if(!process.waitFor(15,TimeUnit.SECONDS))return List.of();
-            return parse(output.get(2,TimeUnit.SECONDS),input);
+            String diagnostics=output.get(2,TimeUnit.SECONDS);
+            if(process.exitValue()==0)refreshTypes(input);
+            return parse(diagnostics,input);
         }catch(InterruptedException error){Thread.currentThread().interrupt();return List.of();}
         catch(java.io.IOException|ExecutionException|TimeoutException error){return List.of();}
         finally{if(process!=null&&process.isAlive())process.destroyForcibly();}

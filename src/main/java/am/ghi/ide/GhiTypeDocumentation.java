@@ -1,6 +1,5 @@
 package am.ghi.ide;
 
-import com.google.gson.*;
 import com.intellij.model.Pointer;
 import com.intellij.openapi.application.ReadAction;
 import com.intellij.openapi.application.ApplicationManager;
@@ -68,12 +67,14 @@ public final class GhiTypeDocumentation implements DocumentationTargetProvider {
         final Document document;
         final Path path,directory;
         final String executable,text,sha;
-        final long documentStamp;
+        final long documentStamp,psiStamp,vfsStamp;
         private Snapshot(PsiFile file,Document document,Path path,Path directory,String executable,
                          String text){
             this.file=file;this.project=file.getProject();this.document=document;this.path=path;
             this.directory=directory;this.executable=executable;this.text=text;this.sha=sha(text);
             this.documentStamp=document.getModificationStamp();
+            psiStamp=GhiCheckedTypes.psi(file);
+            vfsStamp=GhiCheckedTypes.vfs();
         }
         static Snapshot capture(PsiFile file){
             VirtualFile virtual=file.getVirtualFile();
@@ -121,15 +122,21 @@ public final class GhiTypeDocumentation implements DocumentationTargetProvider {
         catch(NoSuchAlgorithmException error){throw new AssertionError(error);}
     }
     static String analyze(Snapshot snapshot,int editorOffset){
+        var checked=analyzeTypes(snapshot,false);
+        return checked==null?null:checked.hover(editorOffset);
+    }
+    static GhiCheckedTypes analyzeTypes(Snapshot snapshot,boolean background){
         if(!snapshot.isCurrent())return null;
         Map<String,FileStamp> projectState=projectState(snapshot.directory);
         if(projectState==null||!snapshot.isCurrent())return null;
-        String json=runProcess(snapshot.project,new ProcessBuilder(snapshot.executable,"analyze","--json","--types","--project",snapshot.directory.toString(),
+        String json=runProcess(background?null:snapshot.project,new ProcessBuilder(snapshot.executable,"analyze","--json","--types","--project",snapshot.directory.toString(),
             "--stdin","--filename",snapshot.path.toString()).directory(snapshot.directory.toFile()),
             snapshot.text.getBytes(StandardCharsets.UTF_8),snapshot::isCurrent,TIMEOUT_NANOS);
         if(json==null)return null;
-        String type=typeAt(json,snapshot.path,snapshot.sha,snapshot.text,editorOffset);
-        return snapshot.isCurrent()&&projectState.equals(projectState(snapshot.directory))?type:null;
+        var types=GhiCheckedTypes.parse(json,snapshot.path,snapshot.sha,snapshot.text);
+        if(types==null||!snapshot.isCurrent()||!projectState.equals(projectState(snapshot.directory)))return null;
+        GhiCheckedTypes.publish(snapshot,snapshot.psiStamp,snapshot.vfsStamp,types);
+        return types;
     }
     private record FileStamp(long size,long modifiedNanos) {}
     private static Map<String,FileStamp> projectState(Path directory){
@@ -190,29 +197,8 @@ public final class GhiTypeDocumentation implements DocumentationTargetProvider {
         process.destroyForcibly();
     }
     static String typeAt(String json,Path path,String sha,String source,int editorOffset){
-        if(editorOffset<0||editorOffset>=source.length())return null;
-        try{
-            JsonObject root=JsonParser.parseString(json).getAsJsonObject();
-            if(root.get("schemaVersion").getAsInt()!=1||!sha.equals(root.get("sha256").getAsString())
-                ||!path.equals(Path.of(root.get("filename").getAsString()).toAbsolutePath().normalize()))return null;
-            JsonArray diagnostics=root.getAsJsonArray("diagnostics");
-            JsonArray capabilities=root.getAsJsonArray("capabilities");
-            if(diagnostics==null||!diagnostics.isEmpty()||capabilities==null)return null;
-            boolean enabled=false;
-            for(JsonElement capability:capabilities)if("expressionTypes".equals(capability.getAsString()))enabled=true;
-            if(!enabled)return null;
-            JsonArray entries=root.getAsJsonArray("expressionTypes");if(entries==null)return null;
-            int byteOffset=utf8Offset(source,editorOffset),byteLength=source.getBytes(StandardCharsets.UTF_8).length;
-            int bestWidth=Integer.MAX_VALUE;String type=null;
-            for(JsonElement entry:entries){
-                JsonObject value=entry.getAsJsonObject();
-                int start=value.get("start").getAsInt(),end=value.get("end").getAsInt();
-                String candidate=value.get("type").getAsString();
-                if(start<0||end<=start||end>byteLength||candidate.isBlank())return null;
-                if(start<=byteOffset&&byteOffset<end&&end-start<bestWidth){bestWidth=end-start;type=candidate;}
-            }
-            return type;
-        }catch(JsonParseException|IllegalStateException|NullPointerException|NumberFormatException|InvalidPathException error){return null;}
+        var checked=GhiCheckedTypes.parse(json,path,sha,source);
+        return checked==null?null:checked.hover(editorOffset);
     }
     static int utf8Offset(String source,int editorOffset){
         int bytes=0;

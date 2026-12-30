@@ -80,12 +80,41 @@ final class GhiGoSymbols {
         }
         return symbol;
     }
-    static GhiSymbols.Symbol resultType(GhiSymbols.Symbol symbol){
+    static final java.util.Set<String> BASIC=java.util.Set.of("int","uint","int8","uint8","int16","uint16","int32","uint32",
+        "int64","uint64","float32","float64","complex64","complex128","rune","byte","uintptr","string","bool");
+    // A trailing Go error is bridged to a Ghi exception. Earlier error slots are ordinary data.
+    static String basicResult(GhiSymbols.Symbol symbol,int slot){
+        if(!(symbol.external instanceof GoFunctionOrMethodDeclaration function))return null;
+        var signature=function.getSignature();
+        if(signature==null||signature.getResult()==null)return "";
+        var result=signature.getResult();
+        List<String> types=new ArrayList<>();
+        if(result.getType()!=null)types.add(result.getType().getText());
+        else if(result.getParameters()!=null)for(var entry:result.getParameters().getParameterDeclarationList()){
+            if(entry.getType()==null)return null;
+            for(int i=0;i<Math.max(1,entry.getParamDefinitionList().size());i++)types.add(entry.getType().getText());
+        }
+        if(!types.isEmpty()&&types.getLast().equals("error"))types.removeLast();
+        if(slot>=types.size())return "";
+        String type=types.get(slot);
+        return BASIC.contains(type.replace("[]",""))||type.equals("error")?type:null;
+    }
+    static GhiSymbols.Symbol resultType(GhiSymbols.Symbol symbol){return resultType(symbol,0);}
+    static GhiSymbols.Symbol resultType(GhiSymbols.Symbol symbol,int slot){
         if(symbol.external instanceof GoTypeSpec)return symbol;
         GoType type=null;
         if(symbol.external instanceof GoFunctionOrMethodDeclaration function){
-            var result=function.getSignature().getResult();
-            if(result!=null){type=result.getType();if(type==null&&result.getParameters()!=null&&!result.getParameters().getParameterDeclarationList().isEmpty())type=result.getParameters().getParameterDeclarationList().getFirst().getType();}
+            var signature=function.getSignature();
+            var result=signature==null?null:signature.getResult();
+            if(result==null)return null;
+            if(slot==0)type=result.getType();
+            if(type==null&&result.getParameters()!=null){
+                for(var entry:result.getParameters().getParameterDeclarationList()){
+                    int size=Math.max(1,entry.getParamDefinitionList().size());
+                    if(slot<size){type=entry.getType();break;}
+                    slot-=size;
+                }
+            }
         }else if(symbol.external instanceof GoNamedElement named)type=named.findSiblingType();
         if(type==null)return null;
         while(type instanceof GoPointerType pointer)type=pointer.getType();

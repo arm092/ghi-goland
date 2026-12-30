@@ -10,8 +10,9 @@ import java.util.ArrayList;
 import java.util.List;
 
 /** Immutable file syntax shared across project snapshots. Never cache resolved imports here. */
-record GhiSyntax(List<GhiSymbols.Token> tokens, List<Block> blocks) {
+record GhiSyntax(List<GhiSymbols.Token> tokens, List<Block> blocks, List<Region> regions, GhiExpressions expressions) {
     // Block zero is the implicit file scope. Other IDs are one-based in source order.
+    record Region(int start,int end,boolean alternatives) {}
     record Block(int start, int end, int parent) {}
 
     static GhiSyntax of(PsiFile file) {
@@ -22,12 +23,17 @@ record GhiSyntax(List<GhiSymbols.Token> tokens, List<Block> blocks) {
     private static GhiSyntax read(PsiFile file) {
         var tokens = new ArrayList<GhiSymbols.Token>();
         var blocks = new ArrayList<Block>();
+        var regions = new ArrayList<Region>();
         var parents = new ArrayDeque<Integer>();
         parents.push(0);
         ASTNode root = file.getNode();
         ASTNode node = root;
         int offset = 0;
         while (true) {
+            var type = node.getElementType();
+            boolean alternatives = type == GhiParser.SWITCH || type == GhiParser.SELECT;
+            if (alternatives || type == GhiParser.IF || type == GhiParser.LOOP)
+                regions.add(new Region(offset,offset+node.getTextLength(),alternatives));
             if (node.getElementType() == GhiParser.BLOCK) {
                 // An unfinished block also owns trailing whitespace up to the caret.
                 var last = node.getLastChildNode();
@@ -43,7 +49,7 @@ record GhiSyntax(List<GhiSymbols.Token> tokens, List<Block> blocks) {
             var kind = node.getElementType();
             int end = offset + node.getTextLength();
             if (kind != TokenType.WHITE_SPACE && kind != GhiLexer.COMMENT && end > offset)
-                tokens.add(new GhiSymbols.Token(node.getText(), offset, end, kind == GhiLexer.IDENTIFIER));
+                tokens.add(new GhiSymbols.Token(node.getText(), offset, end, kind == GhiLexer.IDENTIFIER || node.getTreeParent().getElementType()==GhiParserDefinition.NAME));
             offset = end;
             while (node != root) {
                 if (node.getElementType() == GhiParser.BLOCK) parents.pop();
@@ -53,6 +59,7 @@ record GhiSyntax(List<GhiSymbols.Token> tokens, List<Block> blocks) {
             if (node == root) break;
             node = node.getTreeNext();
         }
-        return new GhiSyntax(List.copyOf(tokens), List.copyOf(blocks));
+        var immutable=List.copyOf(tokens);
+        return new GhiSyntax(immutable, List.copyOf(blocks), List.copyOf(regions), new GhiExpressions(immutable,file.getText()));
     }
 }

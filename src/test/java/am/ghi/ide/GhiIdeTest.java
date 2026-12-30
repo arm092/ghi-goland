@@ -479,6 +479,39 @@ public class GhiIdeTest extends BasePlatformTestCase {
         assertEquals(myFixture.getEditor().getDocument().getLineStartOffset(1)+question,
             GhiExternalAnnotator.editorOffset(myFixture.getEditor().getDocument(),1,unicodeProblems.getFirst().column()));
     }
+    public void testCompilerExpressionTypeCacheAndInvalidation() throws Exception {
+        String compiler=System.getenv("GHI_TEST_COMPILER");
+        if(compiler==null||compiler.isBlank())return;
+        Path root=Files.createDirectory(diskRoot.resolve("checked-types"));
+        Path path=root.resolve("main.ghi");
+        String text="namespace main\nfunc main(){println(\"Հայ\"); value := int64(7); println(value)}\n";
+        Files.writeString(path,text);
+        var virtual=com.intellij.openapi.vfs.LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path);
+        myFixture.configureFromExistingVirtualFile(virtual);
+        var file=myFixture.getFile();
+        var settings=GhiSettings.get(getProject()).getState();
+        String previous=settings.executable,directory=settings.directory;
+        try {
+            settings.executable=compiler;settings.directory=root.toString();
+            var annotator=new GhiExternalAnnotator();
+            var input=annotator.collectInformation(file,myFixture.getEditor(),false);
+            assertNotNull(input.snapshot());
+            var problems=java.util.concurrent.CompletableFuture.supplyAsync(()->annotator.doAnnotate(input)).get(55,TimeUnit.SECONDS);
+            assertTrue(problems.toString(),problems.isEmpty());
+            var view=GhiCheckedTypes.current(file);
+            assertNotNull("Compiler index must be available without first invoking hover",view);
+            int start=text.indexOf("int64");
+            assertEquals("int64",view.exact(start,start+8));
+            assertNull(view.exact(start,start+4));
+            var model=GhiSymbols.forFile(file);
+            var inference=new GhiInference(model);
+            assertEquals("int64",inference.binding(model.symbolAt(file,text.indexOf("value"))).type());
+            var doc=myFixture.getEditor().getDocument();
+            com.intellij.openapi.command.WriteCommandAction.runWriteCommandAction(getProject(),()->doc.replaceString(start,start+5,"int32"));
+            assertNull(GhiCheckedTypes.current(file));
+            assertEquals(text,Files.readString(path));
+        } finally { settings.executable=previous;settings.directory=directory; }
+    }
     public void testCompilerExpressionTypeHoverUsesCurrentBufferAndProjectState() throws Exception {
         String compiler=System.getenv("GHI_TEST_COMPILER");if(compiler==null||compiler.isBlank())return;
         Path root=Files.createDirectory(diskRoot.resolve("type-hover"));Path path=root.resolve("main.ghi");
@@ -911,6 +944,11 @@ public class GhiIdeTest extends BasePlatformTestCase {
         model=GhiSymbols.forFile(file);target=model.resolve(file,file.getText().indexOf("WriteString"));assertNotNull(target);assertTrue(target instanceof com.goide.psi.GoMethodDeclaration);
         assertEquals(java.util.List.of("s string"),model.callAt(file,myFixture.getCaretOffset()).symbol().parameters);
         assertTrue(GhiGoSymbols.importPaths(file,"go:net/h").contains("go:net/http"));
+        file=myFixture.configureByText("bridge.ghi","namespace main\nimport strconv \"go:strconv\"\nfunc main(){read:=strconv.Atoi; alias:=read; n, err := alias(\"42\"); println(n)}\n");
+        model=GhiSymbols.forFile(file);
+        var inference=new GhiInference(model);
+        assertEquals("int",inference.binding(model.symbolAt(file,file.getText().indexOf("n, err"))).type());
+        assertNull(inference.binding(model.symbolAt(file,file.getText().indexOf("err :="))));
         file=myFixture.configureByText("native-import.ghi","namespace main\nimport \"go:net/h<caret>\"\n");
         var variants=myFixture.completeBasic();
         if(variants!=null){var item=java.util.Arrays.stream(variants).filter(candidate->candidate.getLookupString().equals("go:net/http")).findFirst().orElseThrow();myFixture.getLookup().setCurrentItem(item);myFixture.finishLookup(com.intellij.codeInsight.lookup.Lookup.NORMAL_SELECT_CHAR);}

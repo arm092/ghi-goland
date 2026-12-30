@@ -13,7 +13,7 @@ GoLand 2025.1 bundles a Delve version whose Go version check rejects the Go 1.26
 
 The plugin has a [JetBrains Marketplace listing](https://plugins.jetbrains.com/plugin/34508-ghi). Versions become available there after Marketplace review.
 
-To install directly, download the [v1.1.0 ZIP](https://github.com/arm092/ghi-goland/releases/download/v1.1.0/ghi-goland-1.1.0.zip) and use **Settings → Plugins → Install Plugin from Disk**. Configure the compiler executable and project directory under **Settings → Languages & Frameworks → Ghi**.
+To install directly, download the [v1.2.0 ZIP](https://github.com/arm092/ghi-goland/releases/download/v1.2.0/ghi-goland-1.2.0.zip) and use **Settings → Plugins → Install Plugin from Disk**. Configure the compiler executable and project directory under **Settings → Languages & Frameworks → Ghi**.
 
 Use Ghi 1.1.0 or newer for the built-in `ghi.test` helpers and the Quality menu. With Ghi 1.0.0, use the native `go:testing` package.
 
@@ -40,16 +40,25 @@ Open **Tools → Ghi → Quality**. Each action saves open documents and runs in
 
 Navigation and rename recognize typed catch variables, range bindings, multiple short declarations and named results. Completion includes inherited exception fields, `GoError.cause`, and `Make()` and `Many(n)` on values returned by `test.NewFactory`. Explicit `test.FixtureJSON[User]` calls expose members of `User`.
 
-The parser groups blocks, parentheses and brackets even in incomplete files. The symbol model caches immutable tokens per file and indexes declarations by scope. It infers range elements for simple, explicitly typed slices. Complex collection expressions and individual tuple result types still need compiler analysis.
+### Semantic analysis in 1.2.0
 
-| Ghi feature | Editor support | Remaining limits |
-| --- | --- | --- |
-| Classes, namespaces and imports | Navigation, visibility, type imports, generics and rename | Ambiguous structural method families can block rename |
-| Exceptions | Catch-local bindings, inherited fields and stack frame completion | No debugger expression evaluation or breakpoint conditions |
-| Range and multiple declarations | Scoped range names, slice element members and named function results | No general inference for map, channel or tuple elements |
-| Match and ternary expressions | Highlighting, compiler diagnostics and checked type hover | No local inference across arbitrary branches |
-| Native Go and concurrency | Go package completion, diagnostics and race tests | Channel operations and select clauses rely on compiler checks for typing |
-| Built-in testing | Helper names, factory methods and explicitly typed JSON fixtures | Factory inference covers simple builder results |
+While editing, the plugin builds PSI nodes for declarations, control statements and nested groups. It parses expression trees from the current buffer and resolves each name in its lexical scope. Member completion, navigation, rename and parameter hints share the resulting type information. Editor queries use the local model immediately. After a successful background check, the plugin also requests `ghi analyze --json --types` for the current buffer. It indexes the compiler's UTF-8 ranges in editor coordinates and uses exact matches for expression types. The plugin checks the filename, source hash, capabilities and diagnostics before accepting a report. Edits invalidate the index. Completion can reuse ranges in the unchanged prefix before GoLand's temporary identifier.
+
+| Source | What the editor infers |
+| --- | --- |
+| `user, ok := lookup(id)` | Each declared result, including named results and generic substitutions |
+| `users()[0].name`, `cache[key][0]` | Element types through calls, nested maps, slices, arrays and named collections |
+| `for key, user := range cache` | Key and element types inside the loop body |
+| `case user, open := <-incoming` | Receive type and boolean status within that select clause |
+| `ok ? user : nil`, `match` | A common assignable type, including structural interfaces and optionality for nil |
+| `first(users)` | Type parameters from argument types, including generic containers, maps and slices |
+| `if user == nil { return }` | A non-null local after a guard, with invalidation on writes, address escape or capture |
+
+A map lookup or channel receive can produce a missing class value. For example, `cache[key]` has type `?User` for a `map[string]User`, while the value variable in a range loop has type `User`. Completion offers the underlying members so code can be written before the nil check is complete. The compiler checks that each access is valid.
+
+Ghi 1.1.0 exposes expression ranges through its CLI. Declarations, ambiguous references, partially typed code and expressions omitted by the compiler still depend on local resolution. When another project buffer has unsaved changes, the plugin suspends compiler type lookup. Rename can be unavailable for ambiguous structural method families.
+
+The parser also accepts newer syntax, including `final`, `readonly`, fields promoted from constructor parameters, named arguments, generic methods, `?.`, `??` and `??=`. Running or checking those features requires a compiler that supports them.
 
 Saved files use the compiler's project check. For an unsaved buffer, the plugin sends the editor text to `ghi check --stdin --filename` and leaves the file on disk untouched. The buffer must belong to an existing production `.ghi` file in the configured project; new files without a disk path and excluded test files are outside this mode. Diagnostics are discarded if the buffer changes while the check runs.
 
@@ -58,8 +67,6 @@ Editor error messages retain indented continuation lines such as `have` and `wan
 Plugin v0.1.4 handles the richer CLI diagnostics introduced in Ghi v0.2.6. Saved-file editor messages omit source excerpts and carets while retaining type mismatch explanations. The console displays the full compiler output. Unsaved-buffer checks use the compiler's plain overlay output.
 
 With Ghi v0.2.10+, ternary expressions receive compiler diagnostics in the editor. For an unparenthesized nested ternary, the plugin also shows a parentheses hint in unsaved buffers; saved-file checks retain the compiler's richer hint. The IDE does not choose which branch to parenthesize because that would change the expression's meaning.
-
-Member completion follows explicitly declared types and simple constructor, function call, field, method call, and local initializer chains. It does not infer types for compound expressions or arbitrary control flow.
 
 ### Abstract and static members
 
@@ -105,7 +112,7 @@ The repository includes a Gradle wrapper. Use a Java 21 runtime and run:
 ./gradlew test buildPlugin verifyPlugin
 ```
 
-On Windows, use `gradlew.bat`. You can set `-PlocalIde=/path/to/GoLand` to build and verify against an installed IDE without downloading one. Compiler integration tests use `GHI_TEST_COMPILER` for the compiler executable, `GHI_TEST_GO_ROOT` for the Go installation, and `GOMODCACHE` for the Go module cache. Set GHI_TEST_FEATURE_COMPILER and GHI_TEST_HOVER_COMPILER to the same executable for abstract member and hover checks.
+On Windows, use `gradlew.bat`. You can set `-PlocalIde=/path/to/GoLand` to build and verify against an installed IDE without downloading one. Compiler integration tests use `GHI_TEST_COMPILER` for the compiler executable, `GHI_TEST_GO_ROOT` for the Go installation, and `GOMODCACHE` for the Go module cache. Set GHI_TEST_FEATURE_COMPILER and GHI_TEST_HOVER_COMPILER to the same executable for abstract member and hover checks. To test range conversion against a compiler corpus, set `GHI_TEST_CORPUS` to a directory of projects. Each participating subdirectory contains `main.ghi` and `actual.json` produced by `ghi analyze --json --types --project <project> <project>/main.ghi` at that path.
 
 Set `GHI_TEST_REQUEST_JOURNAL` to a Request Journal checkout with its Mojave dependencies installed to enable `testLiveRequestJournalDebugger`. The test copies the consumer into a temporary directory and runs there with free local ports and a separate database.
 

@@ -35,7 +35,8 @@ public final class GhiHighlightingLexer extends LexerBase {
         classify();delegate.start(buffer,startOffset,endOffset,initialState);
     }
     private String text(int i){return i>=0 && i<words.size()?words.get(i).text():"";}
-    private boolean id(int i){return i>=0 && i<words.size() && words.get(i).type()==GhiLexer.IDENTIFIER;}
+    private boolean id(int i){return i>=0 && i<words.size() && (words.get(i).type()==GhiLexer.IDENTIFIER
+        ||text(i).equals("map")&&Set.of("func",".","?.").contains(text(i-1)));}
     private void color(int i,IElementType type){if(i>=0 && i<words.size())colors.put(words.get(i).start(),type);}
     private boolean newline(int left,int right){
         if(left<0 || right>=words.size())return true;

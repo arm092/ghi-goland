@@ -9,6 +9,9 @@ final class GhiModifiers {
     private GhiModifiers() {}
     static boolean at(int index,IntFunction<String> word,IntPredicate identifier,IntPredicate newlineAfter){
         String current=word.apply(index),next=word.apply(index+1);
+        if(current.equals("final"))return !newlineAfter.test(index)&&Set.of("class","func","override","public","private","protected","static").contains(next);
+        if(current.equals("readonly"))return !newlineAfter.test(index)&&identifier.test(index+1)&&!newlineAfter.test(index+1)
+            &&(identifier.test(index+2)||Set.of("?","*","[","map","chan","func","interface","struct","<").contains(word.apply(index+2)));
         boolean abstractWord=current.equals("abstract");
         if(!abstractWord&&!current.equals("static")||newlineAfter.test(index))return false;
         if(next.equals("func")&&word.apply(index+2).equals("("))return false;

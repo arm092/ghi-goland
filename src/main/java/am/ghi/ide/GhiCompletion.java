@@ -31,8 +31,16 @@ public final class GhiCompletion extends CompletionContributor {
                             new GhiTypeImports.Site(insertion.getStartOffset(),insertion.getTailOffset(),choice.symbol().name),choice)));
                 }
             }
+            var inference=new GhiInference(model);
+            var source=model.sources.get(file);
+            int token=source.tokenIndex(parameters.getOffset());
             for(var symbol:available){
-                var item=LookupElementBuilder.create(symbol.name).withTypeText(symbol.kind+(symbol.type.isEmpty()?"":" "+symbol.type),true).withIcon(GhiIcons.FILE);
+                String type=symbol.type;
+                if((symbol.binding!=null||symbol.initializer>=0||type.startsWith("?"))&&result.getPrefixMatcher().prefixMatches(symbol.name)){
+                    var inferred=inference.at(symbol,source,token);
+                    if(inferred!=null)type=inferred.type();
+                }
+                var item=LookupElementBuilder.create(symbol.name).withTypeText((symbol.readonly?"readonly ":symbol.finalMember?"final ":"")+symbol.kind+(type.isEmpty()?"":" "+type),true).withIcon(GhiIcons.FILE);
                 if(symbol.kind.equals("func")||symbol.callable)item=item.withTailText("("+String.join(", ",symbol.parameters)+")",true);
                 result.addElement(item);
             }
